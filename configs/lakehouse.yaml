@@ -55,12 +55,22 @@ tables:
     ms_resource: "silver.ms_resource"
     ms_rt_qps: "silver.ms_rt_qps"
     ms_call_graph: "silver.ms_call_graph"
+    # Additive Week 2 Silver tables from fd3a6ba
+    calls_canonical: "silver.calls_canonical"
+    calls_ambiguous: "silver.calls_ambiguous"
+    trace_validation: "silver.trace_validation"
+    node_minute: "silver.node_minute"
+    resource_minute: "silver.resource_minute"
+    metrics_minute: "silver.metrics_minute"
   gold:
     trace_stats: "gold.trace_stats"
     service_edges: "gold.service_edges"
     service_centrality: "gold.service_centrality"
     service_minute_index: "gold.service_minute_index"
     service_minute_features: "gold.service_minute_features"
+    # Additive Week 2 Gold tables from fd3a6ba
+    service_minute: "gold.service_minute"
+    labels: "gold.labels"
 
 partitioning:
   silver:
@@ -72,3 +82,26 @@ partitioning:
     service_edges: ["snapshot_id", "rpctype"]
     service_centrality: ["snapshot_id"]
     service_minute_features: ["split"]
+
+# Additive Week 2 sections from fd3a6ba
+cadence:
+  node_ms: 30000
+  msresource_ms: 30000
+  msrtqps_ms: 60000
+  target_minute_ms: 60000
+
+silver_calls:
+  valid_rpctypes:
+    - "rpc"
+    - "mc"
+    - "http"
+    - "userDefined"
+    - "db"
+    - "mq"
+  sentinel_tokens:
+    - ""
+    - "(?)"
+    - "NAN"
+  # Two-sided pairing tolerance in milliseconds; explicit config required per docs/decisions.md.
+  timestamp_tolerance_ms: 1000
+  allow_unambiguous_endpoint_repair: true
