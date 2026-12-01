@@ -1,5 +1,7 @@
 """Hand-calculated synthetic fixtures for trace validation and Gold trace_stats/edges (T14, T15, T17, T18)."""
 
+from pathlib import Path
+
 from ie212.gold.service_edges import build_service_edges, project_service_graph
 from ie212.gold.trace_stats import build_comm_type_by_depth, build_trace_stats
 from ie212.quality.reports import build_data_quality_v1_report
@@ -124,3 +126,284 @@ def test_trace_validation_missing_parent_and_endpoint_mismatch():
     )
     assert dq["services"]["overlapping_services"] == 2
     assert dq["traces"]["total_trace_count"] == 3
+
+
+def test_parse_rpcid_parent_and_depth_strict_numeric() -> None:
+    from ie212.silver.traces import parse_rpcid_parent_and_depth
+
+    assert parse_rpcid_parent_and_depth("0") == (None, 1, True)
+    assert parse_rpcid_parent_and_depth("9") == (None, 1, True)
+    assert parse_rpcid_parent_and_depth(" 0 ") == (None, 1, True)
+    assert parse_rpcid_parent_and_depth("0.1") == ("0", 2, True)
+    assert parse_rpcid_parent_and_depth(" 0.1.2 ") == ("0.1", 3, True)
+
+    for bad in (None, "", "   ", "0..1", ".0", "0.", "0.a", "-1", "0.1.b", "0.1²", "foo"):
+        assert parse_rpcid_parent_and_depth(bad) == (None, 0, False)
+
+
+def test_validate_traces_stripped_rpcids_proxy_roots_multi_roots_sentinels_and_reasons() -> None:
+    canonical = [
+        # Trace 1: whitespace-padded rpcid + single proxy root "9" -> valid topology & clean
+        {
+            "traceid": "t_proxy",
+            "timestamp_ms": 1000,
+            "rpcid": " 9 ",
+            "um": "proxy_gw",
+            "dm": "auth",
+            "rpctype": "http",
+        },
+        {
+            "traceid": "t_proxy",
+            "timestamp_ms": 1005,
+            "rpcid": "9.1",
+            "um": "auth",
+            "dm": "db1",
+            "rpctype": "db",
+        },
+        # Trace 2: multiple roots ("0" and "9") -> structurally incomplete + not clean
+        {
+            "traceid": "t_multi_root",
+            "timestamp_ms": 2000,
+            "rpcid": "0",
+            "um": "gw",
+            "dm": "api",
+            "rpctype": "http",
+        },
+        {
+            "traceid": "t_multi_root",
+            "timestamp_ms": 2010,
+            "rpcid": "9",
+            "um": "proxy",
+            "dm": "api",
+            "rpctype": "http",
+        },
+        # Trace 3: sentinel endpoint (raw dm="") -> structurally complete, NOT clean
+        {
+            "traceid": "t_sentinel",
+            "timestamp_ms": 3000,
+            "rpcid": "0",
+            "um": "gw",
+            "dm": "api",
+            "rpctype": "http",
+        },
+        {
+            "traceid": "t_sentinel",
+            "timestamp_ms": 3004,
+            "rpcid": "0.1",
+            "um": "api",
+            "dm": "",
+            "rpctype": "mc",
+        },
+        # Trace 4: malformed rpcid "0.bad" must NOT enter by_rpcid as valid parent for "0.bad.1"
+        {
+            "traceid": "t_malformed",
+            "timestamp_ms": 4000,
+            "rpcid": "0",
+            "um": "gw",
+            "dm": "api",
+            "rpctype": "http",
+        },
+        {
+            "traceid": "t_malformed",
+            "timestamp_ms": 4002,
+            "rpcid": "0.bad",
+            "um": "api",
+            "dm": "svc_x",
+            "rpctype": "rpc",
+        },
+        {
+            "traceid": "t_malformed",
+            "timestamp_ms": 4004,
+            "rpcid": "0.99.1",
+            "um": "svc_x",
+            "dm": "svc_y",
+            "rpctype": "rpc",
+        },
+        # Trace 5: parent-child endpoint mismatch only (topologically complete, not clean)
+        {
+            "traceid": "t_mismatch",
+            "timestamp_ms": 5000,
+            "rpcid": "0",
+            "um": "gw",
+            "dm": "api",
+            "rpctype": "http",
+        },
+        {
+            "traceid": "t_mismatch",
+            "timestamp_ms": 5005,
+            "rpcid": "0.1",
+            "um": "other_caller",
+            "dm": "orders",
+            "rpctype": "rpc",
+        },
+    ]
+    ambiguous = [{"traceid": "t_amb_only", "rpcid": " 0.1 "}]
+
+    tv = validate_traces(canonical, ambiguous)
+    summaries = {s["traceid"]: s for s in tv.trace_summaries}
+
+    # Proxy root trace
+    assert summaries["t_proxy"]["has_root"] is True
+    assert summaries["t_proxy"]["root_count"] == 1
+    assert summaries["t_proxy"]["root_rpcids"] == ["9"]
+    assert summaries["t_proxy"]["has_proxy_root"] is True
+    assert summaries["t_proxy"]["has_multiple_roots"] is False
+    assert summaries["t_proxy"]["is_structurally_complete"] is True
+    assert summaries["t_proxy"]["is_clean_trace"] is True
+    assert summaries["t_proxy"]["min_timestamp_ms"] == 1000
+    assert summaries["t_proxy"]["max_timestamp_ms"] == 1005
+    proxy_calls = [c for c in tv.annotated_calls if c["traceid"] == "t_proxy"]
+    assert proxy_calls[0]["rpcid"] == "9"
+    assert proxy_calls[1]["is_missing_parent"] is False
+
+    # Multiple roots
+    assert summaries["t_multi_root"]["root_count"] == 2
+    assert summaries["t_multi_root"]["has_multiple_roots"] is True
+    assert summaries["t_multi_root"]["is_structurally_complete"] is False
+    assert summaries["t_multi_root"]["is_clean_trace"] is False
+    assert "multiple_roots" in summaries["t_multi_root"]["quality_reasons"]
+
+    # Sentinel trace
+    assert summaries["t_sentinel"]["sentinel_call_count"] == 1
+    assert summaries["t_sentinel"]["is_structurally_complete"] is True
+    assert summaries["t_sentinel"]["is_clean_trace"] is False
+    assert "sentinel_endpoint" in summaries["t_sentinel"]["quality_reasons"]
+
+    # Malformed rpcid not indexed into by_rpcid
+    assert summaries["t_malformed"]["malformed_rpcid_count"] == 1
+    assert summaries["t_malformed"]["missing_parent_count"] == 1
+    assert summaries["t_malformed"]["is_structurally_complete"] is False
+
+    # Endpoint mismatch counted consistently in exclusion_reason_counts
+    assert summaries["t_mismatch"]["is_structurally_complete"] is True
+    assert summaries["t_mismatch"]["is_clean_trace"] is False
+    assert tv.stats["traces_with_endpoint_mismatch"] == 1
+    assert tv.stats["exclusion_reason_counts"]["parent_child_endpoint_mismatch"] == 1
+    assert tv.stats["exclusion_reason_counts"]["sentinel_endpoint"] == 1
+    assert "parent_child_endpoint_mismatch" not in tv.stats["structural_exclusion_reason_counts"]
+    assert tv.stats["traces_with_multiple_roots"] == 1
+    assert tv.stats["traces_with_proxy_root"] == 2  # t_proxy ("9") and t_multi_root ("0", "9")
+
+    # Ambiguous-only trace
+    assert summaries["t_amb_only"]["canonical_call_count"] == 0
+    assert summaries["t_amb_only"]["ambiguous_rpcid_count"] == 1
+    assert summaries["t_amb_only"]["min_timestamp_ms"] is None
+    assert summaries["t_amb_only"]["max_timestamp_ms"] is None
+    assert "unresolved_rpcid_ambiguity" in summaries["t_amb_only"]["quality_reasons"]
+
+
+def test_validate_traces_parquet_partitions_streaming(tmp_path: Path) -> None:
+    import duckdb
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import pytest
+
+    from ie212.silver.traces import validate_traces_parquet_partitions
+
+    bronze_dir = tmp_path / "bronze"
+    p1 = bronze_dir / "dataset=casper_mscallgraph" / "source_file_stem=partition_id_-1"
+    p2 = bronze_dir / "dataset=casper_mscallgraph" / "source_file_stem=partition_id_1"
+    p1.mkdir(parents=True)
+    p2.mkdir(parents=True)
+
+    schema = pa.schema(
+        [
+            pa.field("traceid", pa.string()),
+            pa.field("timestamp", pa.int64()),
+            pa.field("rpcid", pa.string()),
+            pa.field("um", pa.string()),
+            pa.field("rpctype", pa.string()),
+            pa.field("dm", pa.string()),
+            pa.field("interface", pa.string()),
+            pa.field("rt", pa.float64()),
+        ]
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "traceid": "t1",
+                    "timestamp": 1000,
+                    "rpcid": "0",
+                    "um": "gw",
+                    "rpctype": "http",
+                    "dm": "api",
+                    "interface": "/a",
+                    "rt": 10.0,
+                },
+                {
+                    "traceid": "t1",
+                    "timestamp": 1001,
+                    "rpcid": "0",
+                    "um": "gw",
+                    "rpctype": "http",
+                    "dm": "api",
+                    "interface": "/a",
+                    "rt": -9.0,
+                },
+            ],
+            schema=schema,
+        ),
+        p1 / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "traceid": "t2",
+                    "timestamp": 2000,
+                    "rpcid": "0",
+                    "um": "gw",
+                    "rpctype": "http",
+                    "dm": "api",
+                    "interface": "/b",
+                    "rt": 12.0,
+                },
+                {
+                    "traceid": "t2",
+                    "timestamp": 2005,
+                    "rpcid": "0.1",
+                    "um": "api",
+                    "rpctype": "mc",
+                    "dm": "(?)",
+                    "interface": "get",
+                    "rt": 1.0,
+                },
+            ],
+            schema=schema,
+        ),
+        p2 / "part-00000.parquet",
+    )
+
+    silver_dir = tmp_path / "silver"
+    dry = validate_traces_parquet_partitions(bronze_dir, silver_dir, dry_run=True)
+    assert dry["status"] == "dry_run"
+    assert dry["partition_count"] == 2
+    assert not silver_dir.exists()
+
+    res = validate_traces_parquet_partitions(
+        bronze_dir, silver_dir, memory_limit="512MB", compression="snappy"
+    )
+    assert res["status"] == "completed"
+    assert res["partition_count"] == 2
+    assert res["call_stats"]["canonical_call_count"] == 3
+    assert res["call_stats"]["paired_two_sided_count"] == 1
+    assert res["trace_stats"]["total_trace_count"] == 2
+    assert res["trace_stats"]["clean_trace_count"] == 1
+    assert res["trace_stats"]["traces_with_sentinels"] == 1
+
+    con = duckdb.connect()
+    try:
+        cnt = con.execute(
+            f"SELECT COUNT(*) FROM read_parquet('{(silver_dir / 'calls_canonical').as_posix()}/**/*.parquet')"
+        ).fetchone()[0]
+        tr_cnt = con.execute(
+            f"SELECT COUNT(*) FROM read_parquet('{(silver_dir / 'trace_validation').as_posix()}/**/*.parquet')"
+        ).fetchone()[0]
+    finally:
+        con.close()
+    assert cnt == 3
+    assert tr_cnt == 2
+
+    with pytest.raises(FileNotFoundError):
+        validate_traces_parquet_partitions(tmp_path / "missing_dir", silver_dir)

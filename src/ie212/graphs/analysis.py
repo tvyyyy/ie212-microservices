@@ -1,12 +1,13 @@
-"""RQ1 structural graph analysis: degree distributions, load concentration, and Burr fitting (T21, T23).
+"""RQ1 structural graph analysis: degree distributions, 4-curve CDFs, load concentration, and Burr fitting (T21, T23).
 
 Implements:
 - Empirical degree distributions (in-degree, out-degree, total degree) from `service_edges`.
+- Luo et al. (2021) Fig. 4 four-curve degree distributions (per-trace vs. aggregate in/out degrees).
 - Call concentration and load inequality metrics (Gini coefficient, Lorenz curve, top-k% share)
   for qualitative comparison against Luo et al. (2021) §3.1 and Winchester et al. (2025).
 - Discrete / tail-truncated distribution fitting comparing candidate Burr Type XII (Luo Fig. 3a,
   99th-percentile tail truncation) against LogNormal, Exponential, and discrete Power-Law
-  using binned discrete log-likelihood, AIC, and discrete Kolmogorov-Smirnov statistic.
+  using exact integer-grid discrete log-likelihood, AIC, and discrete Kolmogorov-Smirnov statistic.
 """
 
 from __future__ import annotations
@@ -61,6 +62,105 @@ def compute_degree_distribution(
     return rows
 
 
+def _ecdf_curve(values: Sequence[int | float]) -> dict[str, list[float]]:
+    """Compute sorted empirical CDF support and cumulative probabilities."""
+    arr = np.sort(np.asarray([float(v) for v in values], dtype=float))
+    if len(arr) == 0:
+        return {"values": [], "support": [], "cdf": []}
+    unique_vals, counts = np.unique(arr, return_counts=True)
+    cdf = np.cumsum(counts) / float(len(arr))
+    return {
+        "values": arr.tolist(),
+        "support": unique_vals.tolist(),
+        "cdf": cdf.tolist(),
+    }
+
+
+def compute_luo_fig4_four_curve_degrees(
+    annotated_calls: Iterable[Mapping[str, Any]] = (),
+    service_edges: Iterable[Mapping[str, Any]] | None = None,
+    *,
+    exclude_self_loops: bool = True,
+) -> dict[str, Any]:
+    """Compute Luo et al. (2021) Fig. 4 four-curve in/out degree distributions.
+
+    Curves:
+    1. `per_trace_in_degree`: in-degree of each active service within each individual trace.
+    2. `per_trace_out_degree`: out-degree of each active service within each individual trace.
+    3. `aggregate_in_degree`: in-degree of each service in the global dependency graph.
+    4. `aggregate_out_degree`: out-degree of each service in the global dependency graph.
+    """
+    trace_edges: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    derived_edge_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+
+    for call in annotated_calls:
+        if call.get("um_is_sentinel") or call.get("dm_is_sentinel"):
+            continue
+        um = call.get("um")
+        dm = call.get("dm")
+        if um is None or dm is None:
+            continue
+        u = str(um).strip()
+        v = str(dm).strip()
+        if not u or not v or u in {"(?)", "NAN"} or v in {"(?)", "NAN"}:
+            continue
+        if exclude_self_loops and (u == v or bool(call.get("is_self_loop"))):
+            continue
+        tid = "" if call.get("traceid") is None else str(call["traceid"]).strip()
+        trace_edges[tid].add((u, v))
+        if service_edges is None:
+            rpctype = str(call.get("rpctype", "unknown"))
+            derived_edge_counts[(u, v, rpctype)] += 1
+
+    per_trace_in: list[int] = []
+    per_trace_out: list[int] = []
+    for edges_in_trace in trace_edges.values():
+        in_map: dict[str, set[str]] = defaultdict(set)
+        out_map: dict[str, set[str]] = defaultdict(set)
+        trace_nodes: set[str] = set()
+        for u, v in edges_in_trace:
+            trace_nodes.add(u)
+            trace_nodes.add(v)
+            out_map[u].add(v)
+            in_map[v].add(u)
+        for svc in sorted(trace_nodes):
+            per_trace_in.append(len(in_map[svc]))
+            per_trace_out.append(len(out_map[svc]))
+
+    if service_edges is None:
+        agg_input: list[dict[str, Any]] = [
+            {
+                "caller_service": u,
+                "callee_service": v,
+                "rpctype": rpctype,
+                "observed_call_count": cnt,
+            }
+            for (u, v, rpctype), cnt in sorted(derived_edge_counts.items())
+        ]
+    else:
+        agg_input = [dict(e) for e in service_edges]
+
+    agg_rows = compute_degree_distribution(agg_input, exclude_self_loops=exclude_self_loops)
+    agg_in = [int(r["in_degree"]) for r in agg_rows]
+    agg_out = [int(r["out_degree"]) for r in agg_rows]
+
+    return {
+        "exclude_self_loops": exclude_self_loops,
+        "trace_count": len(trace_edges),
+        "aggregate_service_count": len(agg_rows),
+        "per_trace_in_degree": per_trace_in,
+        "per_trace_out_degree": per_trace_out,
+        "aggregate_in_degree": agg_in,
+        "aggregate_out_degree": agg_out,
+        "curves": {
+            "per_trace_in_degree": _ecdf_curve(per_trace_in),
+            "per_trace_out_degree": _ecdf_curve(per_trace_out),
+            "aggregate_in_degree": _ecdf_curve(agg_in),
+            "aggregate_out_degree": _ecdf_curve(agg_out),
+        },
+    }
+
+
 def compute_load_concentration(
     load_by_service: Mapping[str, float] | Sequence[float],
     top_fractions: Sequence[float] = (0.01, 0.05, 0.10, 0.20),
@@ -112,10 +212,10 @@ def compute_load_concentration(
 def _discrete_pmf_from_cdf(cdf_fn, support_k: np.ndarray, upper_bound: int) -> np.ndarray:
     """Discretize a continuous positive distribution onto integer support {1, ..., upper_bound}.
 
-    Follows discrete probability mass P(X = k) = (F(k + 0.5) - F(k - 0.5)) / F(upper + 0.5)
-    with lower edge clipped at 0 so total truncated mass equals 1.0.
+    For `k == 1`, integrates from `0.0` to `1.5` so no mass on `(0, 0.5)` is lost;
+    for `k >= 2`, integrates over `[k - 0.5, k + 0.5]`, normalized by `F(upper + 0.5)`.
     """
-    low_edges = np.maximum(0.0, support_k - 0.5)
+    low_edges = np.where(support_k <= 1.0, 0.0, support_k - 0.5)
     high_edges = support_k + 0.5
     norm = float(cdf_fn(upper_bound + 0.5))
     if not math.isfinite(norm) or norm <= 0.0:
@@ -130,8 +230,9 @@ def fit_discrete_size_distributions(
 ) -> dict[str, Any]:
     """Fit Burr XII and comparator discrete models to integer trace/graph sizes.
 
-    Accounts for integer discreteness via interval PMF `F(k+0.5)-F(k-0.5)` and optionally
-    truncates at `truncate_quantile` (default 0.99, matching Luo et al. 2021 Fig. 3a).
+    Evaluates exact truncated PMFs over the full integer grid `{1, ..., cutoff}` (never
+    re-normalizing over sparse observed support only) and optionally truncates at
+    `truncate_quantile` (default 0.99, matching Luo et al. 2021 Fig. 3a).
     """
     arr = np.asarray([int(x) for x in sizes if int(x) >= 1], dtype=int)
     if len(arr) < 10:
@@ -140,7 +241,11 @@ def fit_discrete_size_distributions(
     raw_max = int(arr.max())
     if truncate_quantile is not None:
         cutoff = int(np.quantile(arr, truncate_quantile))
+        cutoff = max(1, cutoff)
         sample = arr[arr <= cutoff]
+        if len(sample) == 0:
+            cutoff = raw_max
+            sample = arr
     else:
         cutoff = raw_max
         sample = arr
@@ -158,12 +263,12 @@ def fit_discrete_size_distributions(
         n_params: int,
         cdf_fn,
         params_dict: dict[str, float],
+        converged: bool,
     ) -> dict[str, Any]:
         pmf = _discrete_pmf_from_cdf(cdf_fn, support, cutoff)
-        pmf = pmf / pmf.sum()
         loglik = float(np.sum(obs_freq * np.log(pmf)))
         aic = float(2 * n_params - 2.0 * loglik)
-        # Model CDF at support points
+        # Model CDF across full integer grid {1..cutoff}
         all_k = np.arange(1, cutoff + 1, dtype=float)
         full_pmf = _discrete_pmf_from_cdf(cdf_fn, all_k, cutoff)
         full_pmf = full_pmf / full_pmf.sum()
@@ -177,42 +282,57 @@ def fit_discrete_size_distributions(
             "log_likelihood": loglik,
             "aic": aic,
             "discrete_ks": ks_stat,
+            "success": bool(converged),
+            "converged": bool(converged),
         }
 
     # 1. Burr Type XII (scipy.stats.burr12: c, d, scale)
     def _burr_nll(theta: np.ndarray) -> float:
         c, d, scale = np.exp(theta)
-        cdf_fn = lambda x: stats.burr12.cdf(x, c=c, d=d, scale=scale)
-        pmf = _discrete_pmf_from_cdf(cdf_fn, support, cutoff)
-        pmf = pmf / pmf.sum()
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            cdf_fn = lambda x: stats.burr12.cdf(x, c=c, d=d, scale=scale)
+            pmf = _discrete_pmf_from_cdf(cdf_fn, support, cutoff)
         return -float(np.sum(obs_freq * np.log(pmf)))
 
+    x0_burr = np.clip(
+        np.log([2.0, 1.0, max(float(np.median(sample)), 1.0)]),
+        [-5.0, -5.0, -5.0],
+        [4.0, 4.0, 10.0],
+    )
     res_burr = optimize.minimize(
         _burr_nll,
-        x0=np.log([2.0, 1.0, max(float(np.median(sample)), 1.0)]),
-        method="Nelder-Mead",
+        x0=x0_burr,
+        method="L-BFGS-B",
+        bounds=[(-5.0, 4.0), (-5.0, 4.0), (-5.0, 10.0)],
         options={"maxiter": 600},
     )
     b_c, b_d, b_scale = [float(v) for v in np.exp(res_burr.x)]
-    candidates["burr12"] = _evaluate_model(
-        "burr12",
-        3,
-        lambda x: stats.burr12.cdf(x, c=b_c, d=b_d, scale=b_scale),
-        {"c": b_c, "k": b_d, "lambda": b_scale},
-    )
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        candidates["burr12"] = _evaluate_model(
+            "burr12",
+            3,
+            lambda x: stats.burr12.cdf(x, c=b_c, d=b_d, scale=b_scale),
+            {"c": b_c, "k": b_d, "lambda": b_scale},
+            bool(res_burr.success),
+        )
 
     # 2. LogNormal (s, scale)
     def _lognorm_nll(theta: np.ndarray) -> float:
         s, scale = np.exp(theta)
         cdf_fn = lambda x: stats.lognorm.cdf(x, s=s, scale=scale)
         pmf = _discrete_pmf_from_cdf(cdf_fn, support, cutoff)
-        pmf = pmf / pmf.sum()
         return -float(np.sum(obs_freq * np.log(pmf)))
 
+    x0_ln = np.clip(
+        np.log([1.0, max(float(np.median(sample)), 1.0)]),
+        [-6.0, -6.0],
+        [6.0, 12.0],
+    )
     res_ln = optimize.minimize(
         _lognorm_nll,
-        x0=np.log([1.0, max(float(np.median(sample)), 1.0)]),
-        method="Nelder-Mead",
+        x0=x0_ln,
+        method="L-BFGS-B",
+        bounds=[(-6.0, 6.0), (-6.0, 12.0)],
         options={"maxiter": 500},
     )
     ln_s, ln_scale = [float(v) for v in np.exp(res_ln.x)]
@@ -221,6 +341,7 @@ def fit_discrete_size_distributions(
         2,
         lambda x: stats.lognorm.cdf(x, s=ln_s, scale=ln_scale),
         {"sigma": ln_s, "scale": ln_scale},
+        bool(res_ln.success),
     )
 
     # 3. Exponential (scale)
@@ -228,13 +349,14 @@ def fit_discrete_size_distributions(
         scale = float(np.exp(theta[0]))
         cdf_fn = lambda x: stats.expon.cdf(x, scale=scale)
         pmf = _discrete_pmf_from_cdf(cdf_fn, support, cutoff)
-        pmf = pmf / pmf.sum()
         return -float(np.sum(obs_freq * np.log(pmf)))
 
+    x0_exp = np.clip(np.log([max(float(np.mean(sample)), 1.0)]), [-6.0], [12.0])
     res_exp = optimize.minimize(
         _exp_nll,
-        x0=np.log([max(float(np.mean(sample)), 1.0)]),
-        method="Nelder-Mead",
+        x0=x0_exp,
+        method="L-BFGS-B",
+        bounds=[(-6.0, 12.0)],
         options={"maxiter": 300},
     )
     ex_scale = float(np.exp(res_exp.x[0]))
@@ -243,24 +365,26 @@ def fit_discrete_size_distributions(
         1,
         lambda x: stats.expon.cdf(x, scale=ex_scale),
         {"scale": ex_scale},
+        bool(res_exp.success),
     )
 
     # 4. Discrete Power-Law / Zeta over {1..cutoff}: P(X=k) proportional to k^(-alpha)
+    all_k_pl = np.arange(1, cutoff + 1, dtype=float)
+
     def _pl_nll(theta: np.ndarray) -> float:
         alpha = 1.0 + float(np.exp(theta[0]))
-        all_k = np.arange(1, cutoff + 1, dtype=float)
-        norm = float(np.sum(all_k ** (-alpha)))
+        norm = float(np.sum(all_k_pl ** (-alpha)))
         pmf = np.clip((support ** (-alpha)) / norm, 1e-15, 1.0)
         return -float(np.sum(obs_freq * np.log(pmf)))
 
     res_pl = optimize.minimize(
         _pl_nll,
         x0=np.array([0.0]),
-        method="Nelder-Mead",
+        method="L-BFGS-B",
+        bounds=[(-8.0, 6.0)],
         options={"maxiter": 300},
     )
     pl_alpha = 1.0 + float(np.exp(res_pl.x[0]))
-    all_k_pl = np.arange(1, cutoff + 1, dtype=float)
     pl_weights = all_k_pl ** (-pl_alpha)
     pl_pmf_all = pl_weights / pl_weights.sum()
     pl_cdf_all = np.cumsum(pl_pmf_all)
@@ -273,6 +397,8 @@ def fit_discrete_size_distributions(
         "log_likelihood": pl_ll,
         "aic": float(2.0 - 2.0 * pl_ll),
         "discrete_ks": float(np.max(np.abs(obs_ecdf - pl_cdf_all[support.astype(int) - 1]))),
+        "success": bool(res_pl.success),
+        "converged": bool(res_pl.success),
     }
 
     ranked = sorted(candidates.values(), key=lambda m: m["aic"])
