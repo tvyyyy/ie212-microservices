@@ -6,9 +6,11 @@ import ast
 import json
 from pathlib import Path
 import py_compile
+from shutil import copyfile
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from ie212.dashboard_data import load_dashboard_bundle, resolve_artifacts_root
 
@@ -102,3 +104,32 @@ def test_dashboard_auto_resolves_full12h_fallback_and_t36_assets(tmp_path: Path)
     assert len(bundle["tables"]["rq1_centrality_corr"]) == 1
     assert len(bundle["tables"]["rq1_centrality_tiers"]) == 1
     assert bundle["figures"]["rq1_centrality_vs_latency_load.png"] is not None
+
+
+def test_rq1_tab_measured_scopes_and_small_rankings(tmp_path: Path, monkeypatch) -> None:
+    AppTest = pytest.importorskip("streamlit.testing.v1").AppTest
+    monkeypatch.chdir(tmp_path)
+    tables = tmp_path / "reports" / "tables"
+    tables.mkdir(parents=True)
+    for name in ("rq1_bronze_trace_profile", "rq1_observed_dependencies", "t36_degree_t10_0_600000ms"):
+        copyfile(REPO_ROOT / "reports" / "tables" / f"{name}.csv", tables / f"{name}.csv")
+    app = AppTest.from_file(str(REPO_ROOT / "dashboard" / "app.py")).run(timeout=30)
+    assert not app.exception
+    frames = [item.value for item in app.tabs[1].dataframe]
+    assert frames[0].iloc[0]["source_partitions"] == 200
+    assert frames[1].iloc[0]["directed_edges"] == 35384
+    assert frames[2]["tier_services"].sum() == 480
+
+    path = tables / "rq1_service_centrality.csv"
+    path.write_text("service_id,pagerank,total_degree\napi.a,0.2,12\napi-b,0.8,3\n", encoding="utf-8")
+    app.run()
+    assert not app.exception
+    assert app.tabs[1].dataframe[-1].value["service_id"].tolist() == ["api-b", "api.a"]
+    app.tabs[1].selectbox[0].select("total_degree").run()
+    assert app.tabs[1].dataframe[-1].value["service_id"].tolist() == ["api.a", "api-b"]
+    app.tabs[1].text_input[0].set_value(".").run()
+    assert not app.exception
+    assert app.tabs[1].dataframe[-1].value["service_id"].tolist() == ["api.a"]
+    app.tabs[1].text_input[0].set_value("absent").run()
+    assert not app.exception
+    assert any("No services match" in item.value for item in app.tabs[1].caption)

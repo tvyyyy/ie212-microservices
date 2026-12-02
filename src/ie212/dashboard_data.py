@@ -167,6 +167,9 @@ def load_dashboard_bundle(
     )
 
     csv_paths = {
+        "rq1_trace_profile": rep / "tables" / "rq1_bronze_trace_profile.csv",
+        "rq1_dependencies": rep / "tables" / "rq1_observed_dependencies.csv",
+        "t36_degree_sample": rep / "tables" / "t36_degree_t10_0_600000ms.csv",
         "luo_comparison": _first_existing("luo_2021_comparison.csv", tab_candidates),
         "rq1_sensitivity": _first_existing("rq1_sensitivity.csv", tab_candidates),
         "rq1_centrality": _first_existing("rq1_service_centrality.csv", tab_candidates),

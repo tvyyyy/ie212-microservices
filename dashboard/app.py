@@ -29,7 +29,7 @@ def main() -> None:
     if "12h" in scope or "full" in scope:
         st.success(f"Provenance Scope: {scope}")
     elif scope == "pending_production_run":
-        st.warning("Provenance Scope: pending_production_run (showing audited T06/T10 sample tables where stage outputs are absent).")
+        st.warning("Production stage summaries are pending. Each available RQ1 table is labeled with its data scope.")
     else:
         st.info(f"Provenance Scope: {scope}")
 
@@ -81,16 +81,43 @@ def main() -> None:
                 st.caption("`stage_gate_t45b.md` not yet generated.")
 
     with tab2:
-        st.subheader("RQ1 Microservice Call-Graph Topology & Luo et al. (2021) Comparison")
+        tables = bundle["tables"]
+        if tables["rq1_trace_profile"] is not None or tables["rq1_dependencies"] is not None:
+            st.subheader("Observed CASPER topology · 12-hour Bronze cohort")
+            if tables["rq1_trace_profile"] is not None:
+                st.caption("Trace sizes below count source observations before Silver pairs RPC sides.")
+                st.dataframe(tables["rq1_trace_profile"], hide_index=True)
+            if tables["rq1_dependencies"] is not None:
+                st.caption("Directed edges count distinct caller–callee pairs with known endpoints, excluding self-loops.")
+                st.dataframe(tables["rq1_dependencies"], hide_index=True)
+        if tables["t36_degree_sample"] is not None:
+            st.subheader("Degree and telemetry · first 10 minutes")
+            st.caption("T36 ranks matched services by total degree. Each median summarizes services in that tier.")
+            st.dataframe(tables["t36_degree_sample"], hide_index=True)
+
+        st.subheader("Gold call-graph topology & Luo et al. (2021) comparison")
         if bundle["tables"]["luo_comparison"] is not None:
             st.dataframe(bundle["tables"]["luo_comparison"], use_container_width=True)
         if bundle["tables"]["rq1_sensitivity"] is not None:
             st.markdown("**Topology & Trace Completeness Sensitivity**")
             st.dataframe(bundle["tables"]["rq1_sensitivity"], use_container_width=True)
-        if bundle["tables"]["rq1_centrality"] is not None:
-            cdf = bundle["tables"]["rq1_centrality"]
-            top_k = st.slider("Top-K Services by PageRank", min_value=5, max_value=min(100, max(5, len(cdf))), value=min(20, len(cdf)))
-            st.dataframe(cdf.head(top_k), use_container_width=True)
+        cdf = tables["rq1_centrality"]
+        if cdf is None or cdf.empty:
+            st.caption("Service rankings will appear when the RQ1 graph stage exports its centrality table.")
+        else:
+            ranking_metrics = ("pagerank", "total_degree", "in_degree", "out_degree", "approx_betweenness", "kcore")
+            metrics = [key for key in ranking_metrics if key in cdf]
+            if metrics and "service_id" in cdf:
+                metric = st.selectbox("Rank services by", metrics)
+                query = st.text_input("Filter by service ID").strip()
+                matches = cdf[cdf["service_id"].astype(str).str.contains(query, case=False, regex=False)]
+                if matches.empty:
+                    st.caption("No services match this filter.")
+                else:
+                    maximum = min(100, len(matches))
+                    top_k = st.slider("Services to display", 1, maximum, min(20, maximum)) if maximum > 1 else 1
+                    ranked = matches.sort_values([metric, "service_id"], ascending=[False, True])
+                    st.dataframe(ranked.head(top_k), hide_index=True)
 
         if bundle["tables"]["rq1_centrality_tiers"] is not None:
             st.markdown("**Centrality Tiers vs. Telemetry Load / Latency (T36 Non-Causal Association)**")
