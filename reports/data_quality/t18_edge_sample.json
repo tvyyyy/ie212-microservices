@@ -1,0 +1,8 @@
+{
+  "input_cohort": "reports/data_quality/t13_trace_sample.json",
+  "verified_directed_protocol_edges": 1797,
+  "known_endpoint_calls": 15235,
+  "excluded_missing_endpoint_calls": 1925,
+  "self_loop_calls": 1378,
+  "stateful_callee_calls": 10102
+}
