@@ -1,0 +1,12 @@
+{
+  "input": "t10_20261125T190326Z",
+  "selection": "first 24 lexical service IDs with providerRPC_MCR",
+  "services": 24,
+  "min_container_coverage": 0.8,
+  "verified_service_minutes": 263,
+  "target_outcomes": {
+    "missing_next_minute": 25,
+    "target_zero_denominator": 24,
+    "valid": 214
+  }
+}
