@@ -266,20 +266,15 @@ class GlobalLightGBMForecaster:
         val_df: pd.DataFrame | None = None,
         target_col: str = "y_mean_rpc_rt_ms",
     ) -> "GlobalLightGBMForecaster":
+        if val_df is None or val_df.empty:
+            raise ValueError("LightGBM tuning requires a nonempty validation split after cohort filtering.")
         X_tr, cat_cols = self._prepare_frame(train_df)
         y_tr_raw = train_df[target_col].to_numpy(dtype=float)
         y_tr = _transform_target(y_tr_raw, self.target_transform)
 
-        has_val = val_df is not None and len(val_df) > 0
-        if has_val:
-            assert val_df is not None
-            X_va, _ = self._prepare_frame(val_df)
-            y_va_raw = val_df[target_col].to_numpy(dtype=float)
-            y_va = _transform_target(y_va_raw, self.target_transform)
-        else:
-            X_va = X_tr
-            y_va_raw = y_tr_raw
-            y_va = y_tr
+        X_va, _ = self._prepare_frame(val_df)
+        y_va_raw = val_df[target_col].to_numpy(dtype=float)
+        y_va = _transform_target(y_va_raw, self.target_transform)
 
         trials = _generate_lgbm_trial_configs(
             self.search_space, max_trials=self.max_trials, seed=self.seed
@@ -316,7 +311,7 @@ class GlobalLightGBMForecaster:
             fit_kwargs: dict[str, Any] = {}
             if cat_cols:
                 fit_kwargs["categorical_feature"] = cat_cols
-            if has_val and self.early_stopping_rounds > 0:
+            if self.early_stopping_rounds > 0:
                 fit_kwargs["eval_set"] = [(X_va, y_va)]
                 fit_kwargs["callbacks"] = [
                     lgb.early_stopping(stopping_rounds=self.early_stopping_rounds, verbose=False)
@@ -521,6 +516,9 @@ def train_rq2_models_from_features(
                 lm.predict(eval_eval_df),
                 {
                     "trials_evaluated": lm.trials_evaluated,
+                    "selection_split": "validation",
+                    "selection_rows": len(val_df),
+                    "selection_mae_ms": lm.best_val_mae,
                     "params": lm.best_params,
                 },
             )

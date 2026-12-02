@@ -9,12 +9,13 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from ie212.config import load_project_configs
 from ie212.evaluation.metrics import evaluate_rq2_predictions, run_stage_gate_t45b
 from ie212.features.builder import build_feature_sets_from_gold
 from ie212.gold.sql_pipeline import run_gold_sql_pipeline
-from ie212.models.forecasters import train_rq2_models_from_features
+from ie212.models.forecasters import GlobalLightGBMForecaster, train_rq2_models_from_features
 
 MINUTE_MS = 60_000
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -125,6 +126,12 @@ def test_train_evaluate_t45b_and_super_service_extension(tmp_path: Path) -> None
         n_jobs_override=1,
     )
     assert train_sum["status"] == "completed"
+    lightgbm_runs = [row for row in train_sum["models"] if row["model_name"] == "lightgbm"]
+    assert len(lightgbm_runs) == 5
+    for row in lightgbm_runs:
+        assert row["selection_split"] == "validation"
+        assert row["selection_rows"] > 0
+        assert row["selection_mae_ms"] == pytest.approx(row["val_mae"])
     assert (models_dir / "predictions.parquet").is_file()
     assert (models_dir / "feature_importances.csv").is_file()
 
@@ -173,3 +180,11 @@ def test_train_evaluate_t45b_and_super_service_extension(tmp_path: Path) -> None
     gate_fail = run_stage_gate_t45b(tampered)
     assert gate_fail["passed"] is False
     assert gate_fail["checks"]["common_cohort_index_parity"]["passed"] is False
+
+
+def test_lightgbm_cannot_select_trials_on_train_when_validation_is_empty():
+    train = pd.DataFrame({"x": [1, 2], "y_mean_rpc_rt_ms": [5, 10]})
+    model = GlobalLightGBMForecaster(["x"], max_trials=1)
+    with pytest.raises(ValueError, match="nonempty validation split"):
+        model.fit(train, train.iloc[:0])
+    assert model.trials_evaluated == 0
