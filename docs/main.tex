@@ -1,0 +1,65 @@
+% Biên dịch từ thư mục docs bằng XeLaTeX.
+\documentclass[12pt,a4paper]{report}
+\usepackage{fontspec}
+\setmainfont{Latin Modern Roman}
+\usepackage[margin=2.6cm]{geometry}
+\usepackage{booktabs,tabularx,graphicx,amsmath}
+\usepackage[hidelinks]{hyperref}
+\renewcommand{\chaptername}{Chương}
+\renewcommand{\contentsname}{Mục lục}
+\title{Cấu trúc phụ thuộc và hiệu năng microservice trong dữ liệu Alibaba}
+\author{Nguyễn Thúy Vy \and Trần Ngọc Gia Huy}
+\date{Đồ án IE212}
+\begin{document}
+\maketitle
+\tableofcontents
+
+\chapter{Giới thiệu}
+Một yêu cầu của người dùng có thể đi qua nhiều dịch vụ. Sơ đồ lời gọi cho biết yêu cầu đã đi qua đâu, còn số đo CPU, bộ nhớ và thời gian đáp ứng cho biết điều gì xảy ra tại các dịch vụ trong cùng khoảng thời gian. Một dịch vụ có nhiều bên phụ thuộc có thể phục vụ rất nhanh. Ngược lại, một dịch vụ ít xuất hiện trong trace vẫn có thể có độ trễ cao ở một số phút. Đồ án đặt hai nguồn quan sát này cạnh nhau ở cấp dịch vụ và giữ lại mức độ bao phủ của từng phép ghép.
+
+Ba câu hỏi nghiên cứu sử dụng ba đơn vị quan sát khác nhau. RQ1 xét trace và dịch vụ: chuỗi lời gọi sâu bao nhiêu, phụ thuộc tập trung ở đâu, và thứ hạng dịch vụ liên hệ thế nào với tải và độ trễ? RQ2 xét một cặp dịch vụ--phút: biết lịch sử đến phút \(t\), cấu trúc phụ thuộc và tài nguyên của các container cùng host bổ sung bao nhiêu thông tin cho dự báo độ trễ ở phút \(t+1\)? RQ3 xét một lần thực thi truy vấn: với cùng đầu vào và kết quả đã đối soát, thời gian và bộ nhớ của DuckDB, Pandas và PySpark thay đổi thế nào theo quy mô dữ liệu?
+
+Phạm vi là cửa sổ công khai khoảng 12 giờ của Alibaba v2021 và tập phân vùng trace được chọn. Cửa sổ ngắn hạn chế suy luận về chu kỳ nhiều ngày. Dịch vụ có mặt trong đồ thị nhưng thiếu telemetry vẫn đóng góp vào thống kê cấu trúc; những phép đối chiếu với hiệu năng phải công bố mẫu số riêng.
+
+\chapter{Dữ liệu và kiến trúc Lakehouse}
+\section{Nguồn và đơn vị đo}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+Nguồn & Độ phân giải & Một bản ghi biểu diễn gì?\\
+\midrule
+Node & 30 giây & Mức sử dụng CPU và bộ nhớ của một host.\\
+MSResource & 30 giây & Mức sử dụng tài nguyên của một container cùng định danh host.\\
+MSRTQps & 60 giây & Một chỉ số của container; MCR đo lời gọi/giây, RT đo mili giây.\\
+CASPER Shuffled & Sự kiện & Một quan sát lời gọi, gồm trace, đường dẫn RPC, hai đầu dịch vụ và giao thức.\\
+\bottomrule
+\end{tabularx}
+
+Ba bảng telemetry đến từ Alibaba OSS với 38 gói nén. Phần lời gọi sử dụng 200 phân vùng của bản CASPER Shuffled v2021. Cách phân vùng theo mã trace giữ các dòng cùng trace trong một tệp và cho phép kiểm tra quan hệ cha--con. Tệp OSS có cột chỉ mục vô danh ở đầu; cột đầu của tệp CASPER là mã trace. Hai hợp đồng đọc riêng giúp bảo toàn định danh khi chuyển đổi.
+
+\section{Từ dữ liệu nguồn đến bảng phân tích}
+Bronze chuyển dữ liệu sang Parquet nén Zstandard. Tên tệp nguồn, SHA-256 và vị trí dòng cho phép truy ngược một quan sát. Silver dùng Spark để chuẩn hóa telemetry và ghi bảng Iceberg qua REST Catalog, với MinIO làm kho đối tượng. Hai quan sát 30 giây được gom theo phút trước khi ghép với MSRTQps. Cờ về cửa sổ thiếu quan sát và giá trị đo thiếu cho phép đánh giá độ phủ. DuckDB xử lý lời gọi theo phân vùng, phân biệt quan sát hai phía và kiểm tra tính liên thông của trace. Thiếu quan hệ cha--con có thể làm độ sâu quan sát nhỏ đi.
+
+Gold tạo thống kê trace, cạnh giữa dịch vụ và bảng dịch vụ--phút. Cạnh mang số lời gọi quan sát được. Với tài nguyên đồng trú, nhóm tổng hợp số đo các container khác cùng host. CPU host lấy toàn máy làm mẫu số, còn CPU container tính theo quota; phép trừ trực tiếp giữa hai tỷ lệ sẽ trộn hai thang đo.
+
+\section{Bằng chứng nghiệm thu mẫu}
+Lượt Silver \texttt{t10\_20261125T190326Z} đọc 275.356 dòng Node, 2.023.518 dòng MSResource và 5.790.196 dòng MSRTQps. Trong 1.058.011 khóa container--phút của phép ghép chỉ số với tài nguyên, 187 khóa thiếu bản ghi tài nguyên. Phép ghép trái giữ đủ 1.058.011 khóa, tương ứng hệ số nhân 1,0. Các số này mô tả ba tệp phát triển trong khoảng 0--600.000 ms. Biên bản và phép đối soát độc lập được lưu tại \path{reports/data_quality/t10_silver_acceptance.json}.
+
+\chapter{Phương pháp thực nghiệm}
+\section{RQ1: Từ trace đến dịch vụ}
+Ở cấp trace, nhóm xét kích thước, độ sâu và tỷ lệ giao thức theo độ sâu. Với kích thước nguyên, nhóm so sánh Burr XII với log-normal, mũ và power law trên cùng miền cắt tại phân vị 99. Việc cắt đuôi làm thay đổi đối tượng ước lượng, do đó kết quả khớp chỉ mô tả miền giữ lại. Ở cấp dịch vụ, nhóm dựng đồ thị có hướng từ caller đến callee, bỏ cạnh tự nối khi tính centrality. Bậc vào và bậc ra đếm láng giềng; PageRank có trọng số phản ánh phân bố lời gọi; betweenness xấp xỉ vai trò trung gian; k-core trên hình chiếu vô hướng mô tả lõi liên kết. Đồ thị đủ và biến thể bỏ callee stateful cho biết thứ hạng nhạy đến đâu với cách chọn cạnh.
+
+Mỗi dịch vụ xuất hiện một lần trong phép ghép centrality với telemetry tổng hợp theo dịch vụ. Nhóm báo độ phủ từ cả hai phía, so sánh các tầng PageRank, tính tương quan hạng Spearman và hiệu chỉnh Holm cho nhiều phép thử. Cùng biến động về tải, CPU và RT có thể xuất phát từ loại dịch vụ hoặc vị trí triển khai. Dữ liệu quan sát chỉ cho phép diễn giải liên hệ.
+
+\section{RQ2: Nhãn, thời điểm và phép so sánh}
+Với dịch vụ \(s\) tại phút \(u=t+1\), gọi \(q_i\) là provider RPC MCR và \(r_i\) là provider RPC RT của container \(i\). Nhãn là \(\sum_i q_i r_i/\sum_i q_i\) trên các cặp số đo hợp lệ, khi tổng trọng số dương và độ phủ container đạt ít nhất 80\%. Nhãn thiếu ở đúng phút kế tiếp được giữ thiếu. Cách tính này cho container phục vụ nhiều yêu cầu trọng số lớn hơn khi lấy trung bình.
+
+Nhóm chia theo thời gian của nhãn với tỷ lệ 70/15/15 cho huấn luyện, xác thực và kiểm thử. Đặc trưng chỉ sử dụng quan sát sẵn có ở thời điểm dự báo. Năm cấu hình lần lượt xét lịch sử telemetry, định danh dịch vụ, cấu trúc đồ thị, đồ thị cập nhật theo thời gian và thông tin đồng trú. Persistence và trung bình trượt làm mốc cho Ridge và LightGBM. Cổng T45a kiểm tra quan hệ thời gian ở Gold; T45b kiểm tra cùng tập khóa kiểm thử giữa các cấu hình. MAE gộp cho mỗi dòng trọng số bằng nhau, còn MAE trung bình theo dịch vụ giúp nhận ra sai số ở những dịch vụ xuất hiện ít. So sánh cặp dùng Wilcoxon hiệu chỉnh Holm và bootstrap theo khối 15 phút để giữ một phần phụ thuộc thời gian.
+
+\section{RQ3: Chi phí thực thi trên máy Vy}
+Ba tác vụ là tổng hợp telemetry, ghép chỉ số với tài nguyên và host, và tổng hợp cạnh. Mỗi tổ hợp engine, tác vụ, tỷ lệ dữ liệu và số lõi chạy trong tiến trình riêng. Nhóm đối chiếu số dòng và checksum trước khi diễn giải tốc độ. Các mức dữ liệu là 10, 25, 50 và 100\%. Thời gian khởi tạo được ghi riêng với thời gian thực thi sau warm-up; bộ nhớ là RSS cực đại của cây tiến trình, gồm cả JVM của Spark. Phép quét 1, 2, 4 và 8 lõi mô tả khả năng mở rộng trên cấu hình Docker/WSL2 của máy Vy. Một ô hết bộ nhớ hoặc quá hạn là kết quả về giới hạn thực thi và cần được giữ trong bảng.
+
+\paragraph{Nguồn dữ liệu và hợp đồng tái lập.}
+\href{https://github.com/alibaba/clusterdata/tree/master/cluster-trace-microservices-v2021}{Alibaba Cluster Trace v2021};
+\href{https://doi.org/10.7910/DVN/RXIC9Z}{CASPER Shuffled v2021}.
+Trong repository, \path{docs/data_dictionary.md}, \path{docs/split_cohort.md} và \path{docs/benchmark_design.md} ghi chi tiết khóa ghép, biên thời gian và cách đo.
+\end{document}
