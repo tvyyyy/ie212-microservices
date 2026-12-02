@@ -13,6 +13,8 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any, Iterable, Mapping
 
+STATEFUL_RPCTYPES: frozenset[str] = frozenset({"db", "mc"})
+
 
 def build_service_edges(
     canonical_calls: Iterable[Mapping[str, Any]],
@@ -43,6 +45,7 @@ def build_service_edges(
                 "rpctype": rpctype,
                 "observed_call_count": count,
                 "is_self_loop": caller == callee,
+                "is_stateful_callee": rpctype in STATEFUL_RPCTYPES,
             }
         )
     return edges
@@ -53,16 +56,36 @@ def project_service_graph(
     directed: bool = True,
     exclude_self_loops: bool = True,
     allowed_rpctypes: Iterable[str] | None = None,
+    stateless_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Project `service_edges` into a simple directed or undirected graph for centrality."""
     allowed = set(allowed_rpctypes) if allowed_rpctypes is not None else None
+    edge_list = list(edges)
+    stateful_sinks: set[str] = set()
+    if stateless_only:
+        non_stateful_callers = {
+            str(e["caller_service"])
+            for e in edge_list
+            if str(e.get("rpctype", "")) not in STATEFUL_RPCTYPES
+        }
+        for e in edge_list:
+            if str(e.get("rpctype", "")) in STATEFUL_RPCTYPES:
+                callee = str(e["callee_service"])
+                if callee not in non_stateful_callers:
+                    stateful_sinks.add(callee)
+
     projected_weights: dict[tuple[str, str], int] = defaultdict(int)
 
-    for edge in edges:
-        if allowed is not None and str(edge["rpctype"]) not in allowed:
+    for edge in edge_list:
+        rpctype = str(edge.get("rpctype", ""))
+        if allowed is not None and rpctype not in allowed:
+            continue
+        if stateless_only and rpctype in STATEFUL_RPCTYPES:
             continue
         u = str(edge["caller_service"])
         v = str(edge["callee_service"])
+        if stateless_only and (u in stateful_sinks or v in stateful_sinks):
+            continue
         if exclude_self_loops and u == v:
             continue
         key = (u, v) if directed else (min(u, v), max(u, v))

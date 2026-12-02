@@ -52,11 +52,16 @@ RUN grep -vE '^(pyspark|#|[[:space:]]*$)' requirements.txt > /tmp/requirements-d
     && rm -f /tmp/requirements-docker.txt \
     && chmod -R a+rX /opt/venv /app
 
-# Create writable HOME for UID 185 (base image defaults UID 185 to /nonexistent)
-RUN mkdir -p /home/spark && chown -R 185:185 /home/spark
+# Create writable HOME and local spill directory for UID 185 (base image defaults UID 185 to /nonexistent)
+RUN mkdir -p /home/spark /spark-tmp \
+    && chown -R 185:185 /home/spark \
+    && chmod 1777 /spark-tmp
 
 ENV PYTHONPATH=/app/src:/opt/spark/python \
-    HOME=/home/spark
+    HOME=/home/spark \
+    SPARK_LOCAL_DIRS=/spark-tmp
+
+EXPOSE 4040 8501
 
 USER 185
 

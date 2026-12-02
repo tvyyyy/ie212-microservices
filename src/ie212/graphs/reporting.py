@@ -275,22 +275,56 @@ def _plot_fig8b(
     comm_8b: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None,
     scope_note: str,
 ) -> Path:
-    fig = Figure(figsize=(6.4, 4.2))
+    fig = Figure(figsize=(6.8, 4.4))
     ax = fig.add_subplot(111)
-    entries = _extract_comm_8b_entries(comm_8b)
+
+    d1_note: str | None = None
+    if isinstance(comm_8b, Mapping) and "depth_ge_2_overall" in comm_8b:
+        d1 = comm_8b.get("depth_1_summary")
+        if isinstance(d1, Mapping) and int(d1.get("total_calls", 0) or 0) > 0:
+            d1_note = (
+                f"Depth=1 baseline: HTTP {float(d1.get('http_share', 0.0) or 0.0) * 100.0:.1f}% "
+                f"(n={int(d1.get('http_call_count', 0) or 0):,})"
+            )
+        entries = _extract_comm_8b_entries(comm_8b.get("depth_ge_2_overall"))
+    else:
+        raw_entries = _extract_comm_8b_entries(comm_8b)
+        d1_items = [e for e in raw_entries if "depth=1" in e[0]]
+        non_d1 = [e for e in raw_entries if "depth=1" not in e[0]]
+        if d1_items and non_d1:
+            d1_note = f"Depth=1 HTTP: {d1_items[0][1] * 100.0:.1f}% (n={d1_items[0][2]:,})"
+            entries = non_d1
+        else:
+            entries = raw_entries
+
     if entries:
         labels = [e[0] for e in entries]
         pcts = [e[1] * 100.0 for e in entries]
         x_pos = np.arange(len(labels))
-        colors = ["#1B365D" if i % 2 == 0 else "#C85A17" for i in range(len(labels))]
-        ax.bar(x_pos, pcts, color=colors, width=0.6)
+        palette = ["#1B365D", "#C85A17", "#2E7D32", "#6A1B9A", "#00838F", "#5D4037"]
+        colors = [palette[i % len(palette)] for i in range(len(labels))]
+        bars = ax.bar(x_pos, pcts, color=colors, width=0.6)
+        ax.bar_label(bars, fmt="%.1f%%", fontsize=8, padding=2)
         ax.set_xticks(x_pos)
         ax.set_xticklabels(labels, rotation=20, ha="right", fontsize=8)
+        ax.set_ylim(0.0, max(105.0, max(pcts, default=0.0) * 1.15))
     else:
         ax.text(0.5, 0.5, "No communication breakdown data available", ha="center", va="center")
 
-    ax.set_title(f"Luo Fig. 8b Style: Communication Paradigm Share ({scope_note})", fontsize=10)
-    ax.set_ylabel("Share (%)")
+    title = f"Luo Fig. 8b Style: Depth >= 2 Communication Breakdown ({scope_note})"
+    ax.set_title(title, fontsize=10)
+    if d1_note:
+        ax.text(
+            0.98,
+            0.94,
+            d1_note,
+            transform=ax.transAxes,
+            ha="right",
+            va="top",
+            fontsize=8,
+            bbox={"boxstyle": "round,pad=0.3", "facecolor": "#F4F6F9", "edgecolor": "#B0BEC5"},
+        )
+    ax.set_ylabel("Share within Depth >= 2 (%)")
     ax.grid(True, axis="y", linestyle="--", alpha=0.4)
     return _save_figure(fig, fig_path)
 
@@ -305,6 +339,8 @@ def export_luo_2021_comparison_tables(
     comm_8b: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
     load_concentration: Mapping[str, Any] | None = None,
     centrality_rows: Sequence[Mapping[str, Any]] | None = None,
+    sensitivity: Mapping[str, Any] | None = None,
+    telemetry_association: Mapping[str, Any] | None = None,
     scope_note: str = "synthetic_or_sample_validation",
 ) -> dict[str, str]:
     """Export CSV and LaTeX tables comparing IE212 observations against Luo et al. (2021)."""
@@ -352,7 +388,7 @@ def export_luo_2021_comparison_tables(
 
     comm_entries = _extract_comm_8b_entries(comm_8b)
     comm_summary = (
-        "; ".join(f"{name}={share * 100.0:.2f}%" for name, share, _ in comm_entries[:5])
+        "; ".join(f"{name}={share * 100.0:.2f}%" for name, share, _ in comm_entries)
         if comm_entries
         else "N/A"
     )
@@ -508,7 +544,214 @@ def export_luo_2021_comparison_tables(
                 )
         exported["centrality_csv"] = str(cent_csv)
 
+    if sensitivity:
+        sens_csv = tab_root / "rq1_sensitivity.csv"
+        with sens_csv.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(
+                [
+                    "dimension",
+                    "variant",
+                    "count_primary",
+                    "count_secondary",
+                    "mean_metric",
+                    "secondary_metric",
+                    "tail_or_concentration",
+                    "scope_note",
+                ]
+            )
+            for tv in sensitivity.get("topology_variants", ()):
+                writer.writerow(
+                    [
+                        "topology",
+                        tv.get("variant", ""),
+                        int(tv.get("node_count", 0)),
+                        int(tv.get("edge_count", 0)),
+                        f"{float(tv.get('mean_total_degree', 0.0)):.4f}",
+                        int(tv.get("max_total_degree", 0)),
+                        f"gini={float(tv.get('gini_in_calls', 0.0)):.4f}; top5={float(tv.get('top_5pct_in_call_share', 0.0)):.4f}",
+                        scope_note,
+                    ]
+                )
+            for tc in sensitivity.get("trace_completeness_variants", ()):
+                writer.writerow(
+                    [
+                        "trace_completeness",
+                        tc.get("cohort", ""),
+                        int(tc.get("trace_count", 0)),
+                        0,
+                        f"{float(tc.get('size_mean', 0.0)):.4f}",
+                        f"p95={float(tc.get('size_p95', 0.0)):.2f}",
+                        f"depth_mean={float(tc.get('depth_mean', 0.0)):.4f}; std={float(tc.get('depth_std', 0.0)):.4f}",
+                        scope_note,
+                    ]
+                )
+        exported["sensitivity_csv"] = str(sens_csv)
+
+        sens_tex = tab_root / "rq1_sensitivity.tex"
+        stex_lines = [
+            f"% RQ1 sensitivity analysis ({scope_note})",
+            r"\begin{tabular}{llrrll}",
+            r"\hline",
+            r"Dimension & Variant & Primary Count & Secondary Count & Mean Metric & Tail / Notes \\",
+            r"\hline",
+        ]
+        for tv in sensitivity.get("topology_variants", ()):
+            stex_lines.append(
+                f"Topology & {_tex_escape(tv.get('variant', ''))} & {int(tv.get('node_count', 0))} & "
+                f"{int(tv.get('edge_count', 0))} & {float(tv.get('mean_total_degree', 0.0)):.4f} & "
+                f"Top-5\\%={float(tv.get('top_5pct_in_call_share', 0.0)):.4f} \\\\"
+            )
+        for tc in sensitivity.get("trace_completeness_variants", ()):
+            stex_lines.append(
+                f"Trace cohort & {_tex_escape(tc.get('cohort', ''))} & {int(tc.get('trace_count', 0))} & "
+                f"-- & {float(tc.get('size_mean', 0.0)):.4f} & "
+                f"Depth={float(tc.get('depth_mean', 0.0)):.4f} \\\\"
+            )
+        stex_lines.extend([r"\hline", r"\end{tabular}", ""])
+        sens_tex_txt = "\n".join(stex_lines)
+        _validate_no_windows_paths(sens_tex_txt)
+        sens_tex.write_text(sens_tex_txt, encoding="utf-8", newline="\n")
+        exported["sensitivity_tex"] = str(sens_tex)
+
+    if telemetry_association and telemetry_association.get("status") == "ok" and int(telemetry_association.get("matched_service_count", 0)) > 0:
+        n_match = int(telemetry_association.get("matched_service_count", 0))
+        n_cent = int(telemetry_association.get("centrality_service_count", 0))
+        n_telem = int(telemetry_association.get("telemetry_service_count", 0))
+
+        corr_csv = tab_root / "rq1_centrality_telemetry_correlation.csv"
+        with corr_csv.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(
+                [
+                    "centrality_metric",
+                    "telemetry_metric",
+                    "n_matched",
+                    "spearman_rho",
+                    "p_value",
+                    "p_holm",
+                    "matched_over_centrality",
+                    "matched_over_telemetry",
+                    "scope_note",
+                ]
+            )
+            for cr in telemetry_association.get("correlations", ()):
+                writer.writerow(
+                    [
+                        cr.get("centrality_metric", ""),
+                        cr.get("telemetry_metric", ""),
+                        int(cr.get("n_matched", 0)),
+                        f"{float(cr.get('spearman_rho', 0.0)):.6f}",
+                        f"{float(cr.get('p_value', 1.0)):.6e}",
+                        f"{float(cr.get('p_holm', 1.0)):.6e}",
+                        f"{n_match}/{n_cent}",
+                        f"{n_match}/{n_telem}",
+                        scope_note,
+                    ]
+                )
+        exported["centrality_telemetry_corr_csv"] = str(corr_csv)
+
+        tier_csv = tab_root / "rq1_centrality_tier_telemetry.csv"
+        with tier_csv.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(
+                [
+                    "tier",
+                    "service_count",
+                    "median_pagerank",
+                    "mean_mcr",
+                    "median_mcr",
+                    "mean_rt_ms",
+                    "median_rt_ms",
+                    "mean_cpu",
+                    "mean_mem",
+                    "scope_note",
+                ]
+            )
+            for tr in telemetry_association.get("tier_summary", ()):
+                def _fmt(val: Any, prec: int = 4) -> str:
+                    return "" if val is None else f"{float(val):.{prec}f}"
+
+                writer.writerow(
+                    [
+                        tr.get("tier", ""),
+                        int(tr.get("service_count", 0)),
+                        _fmt(tr.get("median_pagerank"), 6),
+                        _fmt(tr.get("mean_mcr"), 4),
+                        _fmt(tr.get("median_mcr"), 4),
+                        _fmt(tr.get("mean_rt_ms"), 4),
+                        _fmt(tr.get("median_rt_ms"), 4),
+                        _fmt(tr.get("mean_cpu"), 4),
+                        _fmt(tr.get("mean_mem"), 4),
+                        scope_note,
+                    ]
+                )
+        exported["centrality_telemetry_tier_csv"] = str(tier_csv)
+
+        t36_tex = tab_root / "rq1_centrality_telemetry.tex"
+        t36_lines = [
+            f"% RQ1 T36 Centrality vs Telemetry (non-causal descriptive association; matched={n_match}/{n_cent} cent, {n_match}/{n_telem} telem; {scope_note})",
+            r"\begin{tabular}{lrrrrr}",
+            r"\hline",
+            r"PageRank Tier & Services & Mean MCR & Mean RT (ms) & Mean CPU & Mean Mem \\",
+            r"\hline",
+        ]
+        for tr in telemetry_association.get("tier_summary", ()):
+            def _tf(val: Any, prec: int = 3) -> str:
+                return "--" if val is None else f"{float(val):.{prec}f}"
+
+            t36_lines.append(
+                f"{_tex_escape(tr.get('tier', ''))} & {int(tr.get('service_count', 0))} & "
+                f"{_tf(tr.get('mean_mcr'), 3)} & {_tf(tr.get('mean_rt_ms'), 3)} & "
+                f"{_tf(tr.get('mean_cpu'), 4)} & {_tf(tr.get('mean_mem'), 4)} \\\\"
+            )
+        t36_lines.extend([r"\hline", r"\end{tabular}", ""])
+        t36_tex_txt = "\n".join(t36_lines)
+        _validate_no_windows_paths(t36_tex_txt)
+        t36_tex.write_text(t36_tex_txt, encoding="utf-8", newline="\n")
+        exported["centrality_telemetry_tex"] = str(t36_tex)
+
     return exported
+
+
+def _plot_centrality_telemetry(
+    fig_path: Path,
+    *,
+    telemetry_association: Mapping[str, Any],
+    scope_note: str,
+) -> Path:
+    fig = Figure(figsize=(8.4, 3.8))
+    ax1 = fig.add_subplot(121)
+    ax2 = fig.add_subplot(122)
+    tiers = list(telemetry_association.get("tier_summary", ()))
+    labels = [f"{tr.get('tier', '').replace('_pagerank', '')}\n(n={int(tr.get('service_count', 0))})" for tr in tiers]
+    mcrs = [0.0 if tr.get("mean_mcr") is None else float(tr["mean_mcr"]) for tr in tiers]
+    rts = [0.0 if tr.get("mean_rt_ms") is None else float(tr["mean_rt_ms"]) for tr in tiers]
+    xs = np.arange(len(tiers))
+
+    ax1.bar(xs, mcrs, color="#1B365D", alpha=0.88, width=0.58)
+    ax1.set_xticks(xs)
+    ax1.set_xticklabels(labels, fontsize=8)
+    ax1.set_ylabel("Mean Traffic (providerRPC MCR)")
+    ax1.set_title("Traffic by PageRank Tier", fontsize=9.5)
+    ax1.grid(True, axis="y", linestyle="--", alpha=0.35)
+
+    ax2.bar(xs, rts, color="#C85A17", alpha=0.88, width=0.58)
+    ax2.set_xticks(xs)
+    ax2.set_xticklabels(labels, fontsize=8)
+    ax2.set_ylabel("Mean Minute RPC RT (ms)")
+    ax2.set_title("Mean Latency by PageRank Tier", fontsize=9.5)
+    ax2.grid(True, axis="y", linestyle="--", alpha=0.35)
+
+    n_m = int(telemetry_association.get("matched_service_count", 0))
+    n_c = int(telemetry_association.get("centrality_service_count", 0))
+    n_t = int(telemetry_association.get("telemetry_service_count", 0))
+    fig.suptitle(
+        f"RQ1 Centrality vs. Service Telemetry (Non-Causal; Matched={n_m}/{n_c} Graph, {n_m}/{n_t} Telemetry; {scope_note})",
+        fontsize=9.5,
+    )
+    fig.tight_layout()
+    return _save_figure(fig, fig_path)
 
 
 def generate_rq1_report_artifacts(
@@ -523,6 +766,8 @@ def generate_rq1_report_artifacts(
     four_curve_degrees: Mapping[str, Any] | None = None,
     centrality_rows: Sequence[Mapping[str, Any]] | None = None,
     load_concentration: Mapping[str, Any] | None = None,
+    sensitivity: Mapping[str, Any] | None = None,
+    telemetry_association: Mapping[str, Any] | None = None,
     scope_note: str = "synthetic_or_sample_validation",
 ) -> dict[str, Any]:
     """Generate all four Luo et al. (2021) RQ1 figures plus CSV/LaTeX comparison tables."""
@@ -552,6 +797,20 @@ def generate_rq1_report_artifacts(
         scope_note=scope_note,
     )
 
+    figures_dict: dict[str, str] = {
+        "fig3a": str(fig3a),
+        "fig3b": str(fig3b),
+        "fig4": str(fig4),
+        "fig8b": str(fig8b),
+    }
+    if telemetry_association and telemetry_association.get("status") == "ok" and telemetry_association.get("tier_summary"):
+        fig_t36 = _plot_centrality_telemetry(
+            fig_root / "rq1_centrality_vs_latency_load.png",
+            telemetry_association=telemetry_association,
+            scope_note=scope_note,
+        )
+        figures_dict["centrality_telemetry"] = str(fig_t36)
+
     tables = export_luo_2021_comparison_tables(
         tables_dir=tab_root,
         size_fit=size_fit,
@@ -560,6 +819,8 @@ def generate_rq1_report_artifacts(
         comm_8b=comm_8b,
         load_concentration=load_concentration,
         centrality_rows=centrality_rows,
+        sensitivity=sensitivity,
+        telemetry_association=telemetry_association,
         scope_note=scope_note,
     )
 
@@ -567,11 +828,6 @@ def generate_rq1_report_artifacts(
         "scope_note": scope_note,
         "figures_dir": str(fig_root),
         "tables_dir": str(tab_root),
-        "figures": {
-            "fig3a": str(fig3a),
-            "fig3b": str(fig3b),
-            "fig4": str(fig4),
-            "fig8b": str(fig8b),
-        },
+        "figures": figures_dict,
         "tables": tables,
     }

@@ -1,0 +1,160 @@
+"""Unit tests for RQ2 forecasting models, evaluation metrics, Holm-Wilcoxon, bootstrap, T45b, and super-services."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import random
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from ie212.config import load_project_configs
+from ie212.evaluation.metrics import evaluate_rq2_predictions, run_stage_gate_t45b
+from ie212.features.builder import build_feature_sets_from_gold
+from ie212.gold.sql_pipeline import run_gold_sql_pipeline
+from ie212.models.forecasters import train_rq2_models_from_features
+
+MINUTE_MS = 60_000
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _build_rq2_dataset(root: Path, *, n_minutes: int = 32, calls_per_min: int = 25) -> tuple[Path, Path]:
+    rng = random.Random(1217)
+    silver = root / "silver"
+    bronze = root / "bronze"
+    gold = root / "gold"
+    features = root / "features"
+    silver.mkdir(parents=True, exist_ok=True)
+    bronze.mkdir(parents=True, exist_ok=True)
+
+    containers = [
+        ("gateway", "gw_1", "node_a"),
+        ("orders", "ord_1", "node_a"),
+        ("payments", "pay_1", "node_b"),
+        ("auth", "auth_1", "node_b"),
+    ]
+    node_rows, res_rows, qps_rows, call_rows = [], [], [], []
+    for m in range(n_minutes):
+        mts = m * MINUTE_MS
+        for half in (0, 30_000):
+            ts = mts + half
+            for nid in ("node_a", "node_b"):
+                node_rows.append(
+                    {
+                        "timestamp": ts,
+                        "nodeid": nid,
+                        "node_cpu_usage": 0.35 + 0.1 * (m % 4) + rng.uniform(0, 0.05),
+                        "node_memory_usage": 0.50 + rng.uniform(0, 0.04),
+                    }
+                )
+            for idx, (svc, inst, nid) in enumerate(containers):
+                res_rows.append(
+                    {
+                        "timestamp": ts,
+                        "msname": svc,
+                        "msinstanceid": inst,
+                        "nodeid": nid,
+                        "instance_cpu_usage": 0.25 + 0.05 * idx + 0.04 * np.sin(m / 3.0),
+                        "instance_memory_usage": 0.40 + 0.03 * idx,
+                    }
+                )
+        for idx, (svc, inst, _) in enumerate(containers):
+            spike = 18.0 if (m % 10 == 8) else 0.0
+            rt_val = 10.0 + 3.0 * idx + 2.5 * np.sin(m / 2.5) + spike + rng.uniform(0, 0.5)
+            qps_rows.append(
+                {"timestamp": mts, "msname": svc, "msinstanceid": inst, "metric": "providerRPC_MCR", "value": 60.0 + m}
+            )
+            qps_rows.append(
+                {"timestamp": mts, "msname": svc, "msinstanceid": inst, "metric": "providerRPC_RT", "value": rt_val}
+            )
+        # Calls dense enough on orders/payments to exercise super-service p95 extension
+        for k in range(calls_per_min):
+            call_rows.append(
+                {
+                    "traceid": f"t_{m}_{k}",
+                    "rpcid": "0.1",
+                    "timestamp_ms": mts + k * 100,
+                    "rpctype": "rpc",
+                    "um": "gateway",
+                    "dm": "orders",
+                    "raw_rt_ms": 11.0 + (k % 5) + (12.0 if m % 10 == 8 else 0.0),
+                    "callee_rt_ms": 11.0 + (k % 5) + (12.0 if m % 10 == 8 else 0.0),
+                    "exclude_from_duration_summary": False,
+                }
+            )
+            call_rows.append(
+                {
+                    "traceid": f"t_{m}_{k}",
+                    "rpcid": "0.1.1",
+                    "timestamp_ms": mts + k * 100 + 20,
+                    "rpctype": "rpc",
+                    "um": "orders",
+                    "dm": "payments",
+                    "raw_rt_ms": 14.0 + (k % 4) + (15.0 if m % 10 == 8 else 0.0),
+                    "callee_rt_ms": 14.0 + (k % 4) + (15.0 if m % 10 == 8 else 0.0),
+                    "exclude_from_duration_summary": False,
+                }
+            )
+
+    pq.write_table(pa.Table.from_pylist(call_rows), silver / "calls_canonical.parquet")
+    pq.write_table(pa.Table.from_pylist(node_rows), bronze / "node.parquet")
+    pq.write_table(pa.Table.from_pylist(res_rows), bronze / "ms_resource.parquet")
+    pq.write_table(pa.Table.from_pylist(qps_rows), bronze / "ms_rt_qps.parquet")
+
+    cfgs = load_project_configs(REPO_ROOT / "configs", dotenv_path=REPO_ROOT / ".env.none", environ={})
+    run_gold_sql_pipeline(silver_dir=silver, bronze_dir=bronze, output_dir=gold, features_cfg=cfgs["features"])
+    build_feature_sets_from_gold(gold_dir=gold, output_dir=features, features_cfg=cfgs["features"], graph_mode="expanding")
+    return gold, features
+
+
+def test_train_evaluate_t45b_and_super_service_extension(tmp_path: Path) -> None:
+    gold, features = _build_rq2_dataset(tmp_path, n_minutes=32, calls_per_min=22)
+    cfgs = load_project_configs(REPO_ROOT / "configs", dotenv_path=REPO_ROOT / ".env.none", environ={})
+    models_dir = tmp_path / "models"
+    eval_dir = tmp_path / "evaluation"
+    tables_dir = tmp_path / "tables"
+    figures_dir = tmp_path / "figures"
+
+    train_sum = train_rq2_models_from_features(
+        features_dir=features,
+        output_dir=models_dir,
+        experiments_cfg=cfgs["experiments"],
+        max_trials_override=2,
+        n_jobs_override=1,
+    )
+    assert train_sum["status"] == "completed"
+    assert (models_dir / "predictions.parquet").is_file()
+    assert (models_dir / "feature_importances.csv").is_file()
+
+    eval_sum = evaluate_rq2_predictions(
+        predictions_dir=models_dir,
+        experiments_cfg=cfgs["experiments"],
+        output_dir=eval_dir,
+        tables_dir=tables_dir,
+        figures_dir=figures_dir,
+        gold_dir=gold,
+        features_dir=features,
+        n_bootstrap_override=40,
+        scope_note="unit_test_synthetic",
+    )
+    assert eval_sum["stage_gate_t45b"]["passed"] is True
+    assert eval_sum["min_service_fallback_applied"] is True
+    assert len(eval_sum["metrics_summary"]) >= 12
+    assert len(eval_sum["ablation_tests"]) >= 6
+
+    ext = eval_sum["super_service_extension"]
+    assert ext["available"] is True
+    assert ext["super_service_count"] >= 2
+    assert ext["terminology"] == "hypothetical_slo_threshold"
+
+    for p in eval_sum["artifacts"].values():
+        assert Path(p).is_file(), f"Missing artifact {p}"
+
+    # Verify T45b detects mismatched common cohort rows across feature sets
+    preds_df = pd.read_parquet(models_dir / "predictions.parquet")
+    tampered = preds_df.loc[~((preds_df["model_name"] == "lightgbm") & (preds_df["feature_set"] == "C") & (preds_df["service_id"] == "gateway"))].copy()
+    gate_fail = run_stage_gate_t45b(tampered)
+    assert gate_fail["passed"] is False
+    assert gate_fail["checks"]["common_cohort_index_parity"]["passed"] is False

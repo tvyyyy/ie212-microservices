@@ -116,6 +116,8 @@ TRACE_VALIDATION_SCHEMA = pa.schema(
         pa.field("min_timestamp_ms", pa.int64()),
         pa.field("max_timestamp_ms", pa.int64()),
         pa.field("is_structurally_complete", pa.bool_()),
+        pa.field("is_topology_connected", pa.bool_()),
+        pa.field("effective_max_depth", pa.int64()),
         pa.field("is_clean_trace", pa.bool_()),
         pa.field("quality_reasons", pa.list_(pa.string())),
         pa.field("structural_reasons", pa.list_(pa.string())),
@@ -352,6 +354,38 @@ def validate_traces(
             quality_reasons.append("sentinel_endpoint")
 
         is_structurally_complete = len(structural_reasons) == 0
+        is_topology_connected = (
+            bool(trace_calls)
+            and has_root
+            and not has_multiple_roots
+            and missing_parent_count == 0
+            and malformed_rpcid_count == 0
+        )
+
+        # Walk actual root->child pointers in parsed_valid to compute connected effective_max_depth
+        memo_depth: dict[str, int] = {}
+        def _connected_depth(node_rid: str, visiting: set[str] | None = None) -> int:
+            if node_rid in memo_depth:
+                return memo_depth[node_rid]
+            p_rid, _ = parsed_valid[node_rid]
+            if p_rid is None:
+                memo_depth[node_rid] = 1
+                return 1
+            if p_rid not in parsed_valid:
+                memo_depth[node_rid] = 0
+                return 0
+            vis = set() if visiting is None else visiting
+            if node_rid in vis:
+                return 0
+            vis.add(node_rid)
+            pd = _connected_depth(p_rid, vis)
+            val = (pd + 1) if pd > 0 else 0
+            memo_depth[node_rid] = val
+            return val
+
+        eff_depths = [_connected_depth(rid) for rid in parsed_valid]
+        effective_max_depth = max([d for d in eff_depths if d > 0], default=0)
+
         is_clean_trace = (
             is_structurally_complete
             and endpoint_mismatch_count == 0
@@ -389,6 +423,8 @@ def validate_traces(
                 "min_timestamp_ms": trace_min_ts,
                 "max_timestamp_ms": trace_max_ts,
                 "is_structurally_complete": is_structurally_complete,
+                "is_topology_connected": is_topology_connected,
+                "effective_max_depth": effective_max_depth,
                 "is_clean_trace": is_clean_trace,
                 "quality_reasons": quality_reasons,
                 "structural_reasons": structural_reasons,
@@ -577,6 +613,8 @@ def _prepare_trace_summary_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "min_timestamp_ms": _coerce_int(row.get("min_timestamp_ms")),
         "max_timestamp_ms": _coerce_int(row.get("max_timestamp_ms")),
         "is_structurally_complete": bool(row.get("is_structurally_complete", False)),
+        "is_topology_connected": bool(row.get("is_topology_connected", row.get("is_structurally_complete", False))),
+        "effective_max_depth": int(row.get("effective_max_depth", 0) or 0),
         "is_clean_trace": bool(row.get("is_clean_trace", False)),
         "quality_reasons": [str(x) for x in (row.get("quality_reasons") or ())],
         "structural_reasons": [str(x) for x in (row.get("structural_reasons") or ())],
@@ -604,7 +642,14 @@ def _discover_parquet_partition_groups(
             if p.suffix.lower() == ".parquet":
                 files_with_roots.append((p.resolve(), p.parent.resolve()))
         else:
-            scan_dir = p / "calls_canonical" if (p / "calls_canonical").is_dir() else p
+            if (p / "calls_canonical").is_dir():
+                scan_dir = p / "calls_canonical"
+            elif (p / "dataset=casper_mscallgraph").is_dir():
+                scan_dir = p / "dataset=casper_mscallgraph"
+            elif (p / "dataset=ms_call_graph").is_dir():
+                scan_dir = p / "dataset=ms_call_graph"
+            else:
+                scan_dir = p
             root_resolved = scan_dir.resolve()
             for f in sorted(scan_dir.rglob("*.parquet")):
                 if f.is_file():
@@ -735,6 +780,15 @@ def validate_traces_parquet_partitions(
             if is_pre_canonical:
                 canonical_calls = rows
                 ambiguous_calls: list[dict[str, Any]] = []
+                # Preserve sibling calls_ambiguous rows if re-running on an existing Silver folder
+                sample_parent = part_files[0].parent
+                if "calls_canonical" in sample_parent.parts:
+                    idx_cc = sample_parent.parts.index("calls_canonical")
+                    sibling_amb_dir = Path(*sample_parent.parts[:idx_cc]) / "calls_ambiguous" / Path(*sample_parent.parts[idx_cc + 1:])
+                    if sibling_amb_dir.is_dir():
+                        amb_files = [af.as_posix() for af in sorted(sibling_amb_dir.rglob("*.parquet"))]
+                        if amb_files:
+                            ambiguous_calls = con.read_parquet(amb_files).to_arrow_table().to_pylist()
                 call_stats = {
                     "raw_row_count": len(rows),
                     "group_count_traceid_rpcid": len(rows),

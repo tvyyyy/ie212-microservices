@@ -11,7 +11,7 @@ services:
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
     command: server /data --console-address ":9001"
     volumes:
-      - minio_data:/data
+      - ${IE212_DOCKER_DATA_DIR:-./.docker-volumes}/minio:/data
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:9000/minio/health/live >/dev/null 2>&1 || silo healthcheck live"]
       interval: 10s
@@ -51,7 +51,7 @@ services:
     command:
       - "mkdir -p /data && chown -R 1000:1000 /data"
     volumes:
-      - iceberg_rest_data:/data
+      - ${IE212_DOCKER_DATA_DIR:-./.docker-volumes}/iceberg-rest:/data
 
   iceberg-rest:
     image: apache/iceberg-rest-fixture@sha256:009f9f6897cc1e8fd6e8133c401c7a3e7c333c71293a621d06a71570ae989c29
@@ -80,7 +80,7 @@ services:
       CATALOG_CLIENT_REGION: ${AWS_REGION:-us-east-1}
       REST_PORT: "8181"
     volumes:
-      - iceberg_rest_data:/data
+      - ${IE212_DOCKER_DATA_DIR:-./.docker-volumes}/iceberg-rest:/data
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8181/v1/config || exit 1"]
       interval: 10s
@@ -103,6 +103,7 @@ services:
         condition: service_healthy
     ports:
       - "4040:4040"
+      - "8501:8501"
     environment:
       MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
       ICEBERG_CATALOG_URI: ${ICEBERG_CATALOG_URI:-http://iceberg-rest:8181}
@@ -111,14 +112,12 @@ services:
       AWS_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:-${MINIO_ROOT_PASSWORD:-}}
       AWS_REGION: ${AWS_REGION:-us-east-1}
       S3_PATH_STYLE_ACCESS: ${S3_PATH_STYLE_ACCESS:-true}
-      SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY:-2g}
+      SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY:-5g}
       SPARK_EXECUTOR_MEMORY: ${SPARK_EXECUTOR_MEMORY:-2g}
+      SPARK_LOCAL_DIRS: /spark-tmp
     volumes:
       - .:/app
+      - ${IE212_DOCKER_DATA_DIR:-./.docker-volumes}/spark-tmp:/spark-tmp
     working_dir: /app
-    mem_limit: 8g
+    mem_limit: 9g
     command: ["sleep", "infinity"]
-
-volumes:
-  minio_data:
-  iceberg_rest_data:

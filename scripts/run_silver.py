@@ -28,7 +28,11 @@ from ie212.silver.calls import (
     CallProcessingConfig,
 )
 from ie212.silver.traces import validate_traces_parquet_partitions
-from ie212.smoke_test import collect_runtime_secrets, sanitize_secret_text
+from ie212.smoke_test import (
+    collect_runtime_secrets,
+    detect_java_major_version,
+    sanitize_secret_text,
+)
 
 STAGE = "silver"
 DEFAULT_CONFIG = "configs/lakehouse.yaml"
@@ -75,6 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     # T13/T14/T16 Calls & Trace Validation arguments
     parser.add_argument(
+        "--bronze-dir",
+        default=None,
+        help="Unified Bronze directory containing dataset=oss_* and/or dataset=casper_mscallgraph partitions.",
+    )
+    parser.add_argument(
         "--input-dir",
         default=None,
         help="Directory containing Bronze/Silver call Parquet partitions (T13/T14).",
@@ -90,7 +99,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         default=None,
-        help="Silver output directory (default: <duckdb.parquet_fallback_dir>/silver for calls, artifacts/t10/silver for metrics).",
+        help="Silver output directory (default: <duckdb.parquet_fallback_dir>/silver).",
+    )
+    parser.add_argument(
+        "--shuffle-partitions",
+        type=int,
+        default=None,
+        help="Override spark.sql.shuffle.partitions for T10 Silver metrics (e.g., 160 for 12h).",
+    )
+    parser.add_argument(
+        "--local-snapshot",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Export local Parquet snapshots alongside Iceberg tables in T10 metrics mode (default: True).",
     )
     parser.add_argument(
         "--quality-report-path",
@@ -237,20 +258,24 @@ def _run_metrics_mode(
     args: argparse.Namespace,
     stage_cfg: dict[str, Any],
     metrics_output_dir: Path,
+    bronze_root: Path | None = None,
 ) -> dict[str, Any]:
     from ie212.silver.metrics import SPECS
     from ie212.silver.pipeline import run_silver_metrics
 
     datasets = list(SPECS) if args.dataset == "all" else [args.dataset]
+    resolved_bronze_root = bronze_root if bronze_root is not None else Path(args.bronze_root)
     return run_silver_metrics(
         stage_cfg,
-        Path(args.bronze_root),
+        resolved_bronze_root,
         metrics_output_dir,
         Path(args.report),
         datasets,
         args.namespace,
         args.threads,
         args.target,
+        shuffle_partitions=args.shuffle_partitions,
+        export_local_parquet=args.local_snapshot,
     )
 
 
@@ -270,7 +295,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     fallback_dir = Path(stage_cfg["duckdb"]["parquet_fallback_dir"])
     default_calls_output_dir = fallback_dir / "silver"
     calls_output_dir = Path(args.output_dir) if args.output_dir else default_calls_output_dir
-    metrics_output_dir = Path(args.output_dir) if args.output_dir else Path("artifacts/t10/silver")
+    metrics_output_dir = Path(args.output_dir) if args.output_dir else default_calls_output_dir
 
     if args.check_config:
         payload = {
@@ -310,8 +335,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.input_dir:
         flat_inputs.append(args.input_dir)
     flat_inputs.extend(_flatten(args.input_parquets))
-    has_calls_input = bool(flat_inputs)
+    effective_bronze_root = Path(args.bronze_root)
+    has_explicit_bronze_root = any(
+        tok == "--bronze-root" or tok.startswith("--bronze-root=") for tok in raw_argv
+    )
     has_metrics_flag = _has_explicit_metrics_flag(raw_argv)
+
+    if args.bronze_dir:
+        bdir = Path(args.bronze_dir)
+        has_oss_dirs = any(
+            (bdir / f"dataset={ds}").is_dir()
+            for ds in ("oss_node", "oss_msresource", "oss_msrtqps")
+        )
+        has_casper_dirs = any(
+            (bdir / sub).is_dir()
+            for sub in ("dataset=casper_mscallgraph", "dataset=ms_call_graph", "calls_canonical")
+        ) or (not has_oss_dirs and bdir.is_dir() and any(bdir.rglob("*.parquet")))
+        if has_oss_dirs and not has_explicit_bronze_root:
+            effective_bronze_root = bdir
+        if has_casper_dirs and not flat_inputs:
+            flat_inputs.append(str(bdir))
+        if has_oss_dirs and args.mode == "auto":
+            java_major = detect_java_major_version()
+            if (java_major is not None and java_major >= 17) or not bool(flat_inputs):
+                has_metrics_flag = True
+            else:
+                print(
+                    f"Note: Java {java_major} < 17 detected; auto mode skipping Spark T10 metrics and running Silver calls only.",
+                    file=sys.stderr,
+                )
+
+    has_calls_input = bool(flat_inputs)
 
     if args.mode == "auto":
         if has_calls_input and has_metrics_flag:
@@ -323,7 +377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(
                 "Error: provide --input-dir or --input-parquet "
-                "(or pass --mode metrics / --bronze-root / --check-config / --write-synthetic-quality-report).",
+                "(or pass --mode metrics / --bronze-root / --bronze-dir / --check-config / --write-synthetic-quality-report).",
                 file=sys.stderr,
             )
             return 2
@@ -343,11 +397,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"stage": STAGE, "mode": "calls", **calls_summary}, indent=2))
             return 0
         if mode == "metrics":
-            metrics_summary = _run_metrics_mode(args, stage_cfg, metrics_output_dir)
+            metrics_summary = _run_metrics_mode(
+                args, stage_cfg, metrics_output_dir, bronze_root=effective_bronze_root
+            )
             print(json.dumps({"stage": STAGE, "mode": "metrics", **metrics_summary}, indent=2))
             return 0
         # mode == "all"
-        metrics_summary = _run_metrics_mode(args, stage_cfg, metrics_output_dir)
+        metrics_summary = _run_metrics_mode(
+            args, stage_cfg, metrics_output_dir, bronze_root=effective_bronze_root
+        )
         calls_summary = _run_calls_mode(args, stage_cfg, flat_inputs, calls_output_dir)
         print(
             json.dumps(

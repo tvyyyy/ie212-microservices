@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -20,7 +21,7 @@ from ie212.config import (
 )
 from ie212.ingestion.bronze import ingest_bronze
 from ie212.ingestion.manifest import DEFAULT_BRONZE_MANIFEST_PATH, validate_manifest_path
-from ie212.ingestion.schemas import BronzeError
+from ie212.ingestion.schemas import BronzeError, resolve_oss_archive_urls
 
 STAGE = "bronze"
 DEFAULT_CONFIG = "configs/data.yaml"
@@ -83,6 +84,21 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         default=[],
         help="Remote HTTP/OSS archive URL(s) to stream with resumable Range downloads (repeatable).",
+    )
+    parser.add_argument(
+        "--stream-full-oss",
+        action="store_true",
+        help="Resolve and stream-convert all archive URLs from configs/data.yaml for enabled OSS datasets (or --dataset).",
+    )
+    parser.add_argument(
+        "--include-local-casper",
+        action="store_true",
+        help="When used with --stream-full-oss, also ingest local CASPER partition_id=*.csv.gz files into --output-dir.",
+    )
+    parser.add_argument(
+        "--casper-dir",
+        default=None,
+        help="Directory containing CASPER partition_id=*.csv.gz files for --include-local-casper (default: <paths.raw_dir>/mscallgraph).",
     )
     parser.add_argument(
         "--output-dir",
@@ -164,6 +180,17 @@ def _flatten(nested: Sequence[Sequence[str]]) -> list[str]:
     return [item for group in nested for item in group]
 
 
+def _resolve_effective_download_dir(explicit_download_dir: str | None) -> str | None:
+    if explicit_download_dir:
+        return explicit_download_dir
+    spark_local = os.environ.get("SPARK_LOCAL_DIRS", "")
+    for raw_entry in spark_local.split(","):
+        candidate = raw_entry.strip()
+        if candidate and Path(candidate).is_dir():
+            return str(Path(candidate) / "bronze_dl")
+    return None
+
+
 def _resolve_manifest_path(manifest_path: str | None, data_cfg: Mapping[str, Any]) -> Path:
     if manifest_path is not None:
         return Path(manifest_path)
@@ -205,8 +232,71 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
+    effective_download_dir = _resolve_effective_download_dir(args.download_dir)
+
+    if args.stream_full_oss:
+        target_datasets = (
+            [args.dataset]
+            if args.dataset
+            else ["oss_node", "oss_msresource", "oss_msrtqps"]
+        )
+        summaries: dict[str, Any] = {}
+        try:
+            cleanup_flag = True if args.cleanup_temp_archives is None else args.cleanup_temp_archives
+            if args.include_local_casper:
+                raw_root = str(data_cfg.get("paths", {}).get("raw_dir", "data/raw"))
+                casper_root = Path(args.casper_dir) if args.casper_dir else (Path(raw_root) / "mscallgraph")
+                casper_files = sorted(casper_root.glob("partition_id=*.csv.gz"))
+                if not casper_files:
+                    raise FileNotFoundError(
+                        f"No partition_id=*.csv.gz files found in {casper_root} for --include-local-casper"
+                    )
+                summaries["casper_mscallgraph"] = ingest_bronze(
+                    dataset="casper_mscallgraph",
+                    input_paths=[str(p) for p in casper_files],
+                    urls=[],
+                    output_dir=args.output_dir,
+                    manifest_path=effective_manifest_path,
+                    download_dir=effective_download_dir,
+                    data_cfg=data_cfg,
+                    lakehouse_cfg=lakehouse_cfg,
+                    compression=args.compression,
+                    chunk_rows=args.chunk_rows,
+                    concurrency=args.concurrency,
+                    force=args.force,
+                    cleanup_temp_archives=False,
+                    upload_s3=args.upload_s3,
+                    s3_endpoint=args.s3_endpoint,
+                    dry_run=args.dry_run,
+                )
+            for ds_name in target_datasets:
+                ds_urls = resolve_oss_archive_urls(ds_name, data_cfg)
+                summaries[ds_name] = ingest_bronze(
+                    dataset=ds_name,
+                    input_paths=[],
+                    urls=ds_urls,
+                    output_dir=args.output_dir,
+                    manifest_path=effective_manifest_path,
+                    download_dir=effective_download_dir,
+                    data_cfg=data_cfg,
+                    lakehouse_cfg=lakehouse_cfg,
+                    compression=args.compression,
+                    chunk_rows=args.chunk_rows,
+                    concurrency=args.concurrency,
+                    force=args.force,
+                    cleanup_temp_archives=cleanup_flag,
+                    upload_s3=args.upload_s3,
+                    s3_endpoint=args.s3_endpoint,
+                    dry_run=args.dry_run,
+                )
+        except (BronzeError, FileNotFoundError, ValueError, OSError) as exc:
+            print(f"Bronze full-OSS streaming failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"stage": STAGE, "mode": "stream_full_oss", "datasets": summaries}, indent=2))
+        return 0
+
     if not args.dataset:
-        print("Error: --dataset is required unless --check-config is specified.", file=sys.stderr)
+        print("Error: --dataset is required unless --check-config or --stream-full-oss is specified.", file=sys.stderr)
         return 2
 
     flat_inputs = _flatten(args.inputs)
@@ -225,7 +315,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             urls=flat_urls,
             output_dir=args.output_dir,
             manifest_path=effective_manifest_path,
-            download_dir=args.download_dir,
+            download_dir=effective_download_dir,
             data_cfg=data_cfg,
             lakehouse_cfg=lakehouse_cfg,
             compression=args.compression,

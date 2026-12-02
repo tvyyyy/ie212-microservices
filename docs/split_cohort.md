@@ -55,3 +55,8 @@ Feature sets **A**, **B**, and **C** are evaluated on the exact same `(service_i
 | Cohort loss log (`valid_target` -> `post_warmup` -> `A` -> `B` -> `C`) | Verified in `tests/test_splits_cohort.py` | Pending real Alibaba v2021 ingestion |
 
 Sources: `configs/features.yaml`, `src/ie212/gold/splits.py`, `docs/decisions.md`, and external workspace context (`metadata.txt` and `agents_ie212.md`, maintained outside the repository).
+
+
+### Implementation Notes (1 December 2026)
+- Implemented both static warmup (`train_only_calls` with `timestamp_ms < graph_warmup_end_minute`) and causal expanding pre-`t` snapshots (`compute_expanding_graph_cutoffs` capped at `train_end_minute`, stepped every 60 minutes after initial warmup) in `src/ie212/features/builder.py`.
+- Common-cohort parity across all five feature sets (`A`, `A_id`, `B`, `B_dynamic`, `C`) is enforced programmatically before statistical ablation testing by `run_stage_gate_t45b` (`stage_gate_t45b.md`).

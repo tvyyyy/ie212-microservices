@@ -30,6 +30,10 @@ STAGE_CLIS: list[tuple[str, str, str]] = [
     ("run_gold.py", "gold", "configs/lakehouse.yaml"),
     ("run_graphs.py", "graphs", "configs/features.yaml"),
     ("run_stage_gate_t45a.py", "stage_gate_t45a", "configs/features.yaml"),
+    ("run_features.py", "features", "configs/features.yaml"),
+    ("run_train.py", "train", "configs/experiments.yaml"),
+    ("run_evaluate.py", "evaluate", "configs/experiments.yaml"),
+    ("run_benchmark.py", "benchmark", "configs/benchmarks.yaml"),
 ]
 
 

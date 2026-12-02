@@ -16,9 +16,7 @@ The study combines descriptive graph analysis, next-minute mean RPC response-tim
 
 ## Implementation Status
 
-As of **26 November 2026**, the Docker Linux stack, Spark/DuckDB Iceberg smoke test, and idempotent Bronze conversion/S3 upload have been exercised on Vy's host. This branch adds the T02 official-source crosscheck, measured T06 quality reports, the audited T07 sampling cohort, and executable T10 Silver normalization for Node, MSResource, and MSRTQps. See [task evidence](reports/data_quality/t06_sample_profile.md), [sampling scope](docs/sampling_plan.md), and [Silver runbook](docs/silver_metrics_runbook.md).
-
-The development scope comprises three inclusive 0..600000 ms OSS samples and five whole CASPER partitions; it is not the full dataset or the full RQ2 time series. Call/trace Silver transformations, Gold datasets, models, and benchmarks remain separate work. The diagram below shows the target architecture, including stages not yet accepted end-to-end.
+As of **2 December 2026**, the Docker Linux stack, Spark/DuckDB Iceberg smoke test, source/sample data audits (`T02`, `T06`, `T07`, `T10` on 10,532,550 sample rows), and all Medallion/RQ pipeline stages (`Bronze -> Silver -> Gold SQL -> RQ1/RQ2/RQ3 -> Streamlit Dashboard`) have been implemented and verified via automated tests (`tmp_path` unit and E2E suites). Full 12-hour OSS + 200-partition CASPER production execution on the primary Docker host (Vy's `D:` drive) remains the next runtime milestone. See [task evidence](reports/data_quality/t06_sample_profile.md), [sampling scope](docs/sampling_plan.md), and [Silver runbook](docs/silver_metrics_runbook.md).
 
 ## Research Questions
 
@@ -81,7 +79,7 @@ flowchart TB
     style ext stroke-dasharray: 5 5
 ```
 
-MinIO provides object storage (`9000`/`9001`), Parquet provides the columnar file representation, and Apache Iceberg manages Silver and Gold tables through an **Iceberg REST Catalog** (`8181`) planned for deployment on Docker Linux on the primary execution host. PySpark (to be pinned to `4.1.*` or `3.5.*` to match Maven `iceberg-spark-runtime`) is the primary ETL engine. After PySpark aggregates `service_edges`, **NetworKit** will compute all four centrality measures (`Degree`, `PageRank`, `EstimateBetweenness`, `CoreDecomposition`) on Python 3.11/3.12. The initial Spark deployment is planned to operate locally; distributed multi-node scalability claims require separate empirical evidence.
+MinIO provides object storage (`9000`/`9001`), Parquet provides the columnar file representation, and Apache Iceberg manages Silver and Gold tables through an **Iceberg REST Catalog** (`8181`) deployed on Docker Linux on the primary execution host. **PySpark 4.1.4** (`iceberg-spark-runtime-4.1_2.13:1.11.0`) performs telemetry Silver ETL and spark RQ3 workloads, while **DuckDB 2.0.1** runs out-of-core SQL aggregation and causal feature engineering, and **NetworKit 11.3** computes all four centrality measures (`Degree`, `PageRank`, `EstimateBetweenness`, `CoreDecomposition`) on Python 3.12. The Spark deployment operates locally; distributed multi-node scalability claims require separate empirical evidence.
 
 RQ3 evaluates transformations on fixed, documented inputs. DuckDB prioritizes direct `iceberg_scan('s3://...')` (with an explicit Parquet-export fallback whose export cost is recorded separately if catalog compatibility limits are encountered in P1). Any conversion required for engine interoperability will be documented, together with whether its cost is included in the measured workload.
 
@@ -99,9 +97,11 @@ A prediction sample represents a service at forecast-origin minute `t`; its targ
 
 | Configuration | Information available at the forecast origin |
 | --- | --- |
-| **A — Service history** | Historical latency, traffic, service resources, lagged values, and rolling statistics. |
-| **B — Graph structure** | All features in A, supplemented by structural descriptors from a graph constructed exclusively from training data. |
-| **C — Co-location activity** | All features in B, supplemented by host load and observed activity of other containers sharing the host. |
+| **A — Service history** | Historical latency, traffic, service resources, causal `RANGE` ms lags, and rolling statistics (`5/15/30` min). |
+| **A_id — Identity control** | All features in A plus Train-only `service_id_code` (`-1` for unseen services) and Train-only historical summary statistics. |
+| **B — Graph structure** | All features in `A_id`, supplemented by pre-`t` NetworKit structural descriptors (expanding every 60 min after warmup and capped by `train_end_minute`, or static `train_only` warmup). |
+| **B_dynamic — 1-hop dynamic graph** | All features in B plus 1-hop upstream caller traffic and downstream callee latency/z-score states computed over the pre-`t` causal graph. |
+| **C — Co-location activity** | All features in `B_dynamic`, supplemented by container-weighted host load and true neighbor container contention (`coloc_other_*`, excluding host-minus-container math per Issue #119). |
 
 Train, Validation, and Test will be separated chronologically by target timestamp, with an initial proposed ratio of **70/15/15**. Preprocessing will be fitted on Train, model selection will use Validation, and Test will be reserved for final evaluation. A/B/C comparisons will use the same services and timestamps. To prevent intra-train leakage, the training-only graph snapshot uses a dedicated **warm-up window** at the start of Train so graph descriptors are strictly available at every forecast origin. Paired Wilcoxon signed-rank tests with Holm correction and effect sizes serve as supplementary analysis when statistical assumptions hold.
 
@@ -177,7 +177,7 @@ Reusable implementation belongs in `src/ie212/`, stage entrypoints in `scripts/`
 
 The authoritative project specification (`metadata.txt`), implementation guide (`agents_ie212.md`), and planning/structure workbooks (`IE212_ke_hoach.xlsx`, `IE212_cau_truc_thu_muc_cap_nhat.xlsx`) are maintained **outside the repository** in each contributor's local workspace context directory (excluded via `.gitignore`). Contributors must consult these documents before implementation; no machine-specific absolute paths or copies of those workbooks should be committed to Git.
 
-Technical documentation is maintained in a flat `docs/` directory. The team will supply its existing LaTeX report as `docs/main.tex` (compiled with **XeLaTeX** for Vietnamese Unicode support); this file is not yet present. Analytical figures and tables belong in `reports/figures/` and `reports/tables/`, referenced through `../reports/figures/` and `../reports/tables/`. The interactive dashboard will be implemented in `dashboard/` using **Streamlit**.
+Technical documentation is maintained in a flat `docs/` directory (`docs/main.tex` compiled with **XeLaTeX**). Analytical figures and tables belong in `reports/figures/` and `reports/tables/`, referenced through `../reports/figures/` and `../reports/tables/`. The interactive 4-tab explorer is implemented in `dashboard/app.py` using **Streamlit**.
 
 Reproducibility records will include data manifests, seeds, sampling scope, environment versions, resource budgets, split boundaries, model parameters, graph snapshots, and benchmark conditions. Results will be reported as measured, including cases where additional features do not improve prediction or a single-machine engine outperforms Spark.
 
@@ -191,3 +191,140 @@ Reproducibility records will include data manifests, seeds, sampling scope, envi
 ## Collaboration
 
 Development takes place in a shared repository using `feature/<task>` branches. Each change is submitted through a pull request and reviewed by the other team member before merging. Raw data, credentials, and large generated artifacts must remain outside version control. Weekly planning and repository-structure workbooks are maintained in the external workspace context directory.
+
+
+---
+
+## Architecture Upgrade & Full Implementation Status (December 2026)
+
+All six Medallion/RQ pipeline stages and unit/E2E test suites have been implemented beyond the initial Week 1–2 scaffold:
+
+- **Bronze -> Silver (`scripts/run_bronze.py`, `scripts/run_silver.py`)**: Added `--stream-full-oss` full 12h streaming ingestion, configurable Spark shuffle partitions (`max(32, threads * 32)` with AQE), multi-file SHA-256 lineage verification in `scripts/verify_silver.py`, DuckDB SQL 30s/60s boundary alignment verifier (`ie212.quality.window_alignment`), and strict `calls.py`/`traces.py` pairing + connected-topology validation.
+- **Out-of-Core Gold SQL (`src/ie212/gold/sql_pipeline.py`, `scripts/run_gold.py`)**: Replaced row-by-row Python `.to_pylist()` loops with out-of-core DuckDB SQL (`COPY ... TO ... PARQUET`), added `is_stateful_callee` (`db`/`mc`), `container_coverage_ratio` (`--min-container-coverage`), and true co-located neighbor contention (`coloc_other_cpu_sum`, `coloc_other_mem_sum`, `coloc_other_container_count`, `coloc_other_service_count`) avoiding Alibaba Issue #119.
+- **Stage Gate T45a (`scripts/run_stage_gate_t45a.py`, `ie212.quality.leakage_audit.verify_gold_parquet_dir_sql`)**: SQL-backed verification preserving valid zero-MCR recovery transitions while blocking zero-imputed targets, gap jumps, duplicate keys, split overlaps, warmup leakage, and Issue #119 expressions.
+- **RQ1 Graph & Sensitivity (`scripts/run_graphs.py`, `src/ie212/graphs/`)**: Normalized discrete truncated Burr XII / LogNormal / Exponential / Power-Law MLE over `{1..cutoff}`, multi-start `L-BFGS-B`, NetworKit `SinkHandling.DistributeSinks` PageRank, out-of-core SQL 4-curve degree computation, `in_call_count` load concentration, and `rq1_sensitivity.json` (`full_graph` vs `stateless_only`, trace completeness cohorts, partition convergence).
+- **RQ2 Causal Forecasting & Evaluation (`scripts/run_features.py`, `scripts/run_train.py`, `scripts/run_evaluate.py`)**: Causal millisecond `RANGE` windows, expanding pre-`t` (60-min cadence) / warmup-only graphs, 5-level ablation ladder (`A -> A_id -> B -> B_dynamic -> C`), `Persistence`, `MovingAverage`, `Ridge`, deterministic `GlobalLightGBM` (`seed=1217`, `log1p`, identical trial budget), Stage Gate T45b common-cohort parity check, Holm-Wilcoxon + 15-min moving-block bootstrap CIs, and conditional super-service `p95` + hypothetical SLO alerts.
+- **RQ3 Isolated Benchmarks (`scripts/run_benchmark.py`, `src/ie212/benchmarks/`)**: Separate subprocess workers per `(engine, workload, fraction, cores)` cell with 25ms recursive process-tree RSS polling (Linux `/proc` + JVM / Windows `psapi` / `psutil`), Java < 17 graceful skip (`skipped_java_lt_17`), and checksum equivalence audit.
+- **Dashboard & Academic Report**: 4-tab Explorer (`dashboard/app.py`), 300 DPI architecture diagram (`../pipeline.png`), and XeLaTeX report (`docs/main.tex` with `\IfFileExists` guards for full 12h tables/figures).
+
+---
+
+## Full 12h Production Execution Runbook on Vy's Host (`D:` Drive)
+
+Vy's Windows 11 + Docker Desktop (WSL2) machine has ~154 GB free on `D:` and ~21.8 GB free on `C:`. **Do NOT store MinIO/Iceberg/Spark volumes or Parquet artifacts on `C:`.**
+
+### 1. Cap WSL2 Memory & Place Repo/Volumes on `D:`
+Create or update `C:\Users\<VyUser>\.wslconfig`:
+```ini
+[wsl2]
+memory=10GB
+processors=8
+swap=4GB
+```
+Restart WSL2 once (`wsl --shutdown` in PowerShell), then clone/pull onto `D:\DoAn\IE212\ie212-microservices`, create `D:\ie212_data\docker_volumes\{minio,iceberg-rest,spark-tmp}`, and configure `.env`:
+```env
+MINIO_ROOT_USER=ie212admin
+MINIO_ROOT_PASSWORD=<strong-password>
+IE212_DOCKER_DATA_DIR=D:/ie212_data/docker_volumes
+SPARK_DRIVER_MEMORY=6g
+SPARK_EXECUTOR_MEMORY=2g
+```
+Start the Lakehouse stack:
+```powershell
+cd D:\DoAn\IE212\ie212-microservices
+docker compose up -d --build
+```
+
+### 2. End-to-End 12h Execution Commands (Inside App Container / Linux OpenJDK 17)
+Or run the unified orchestrator inside `ie212-spark` (`bash scripts/run_full_12h.sh`), or execute step-by-step:
+```bash
+# 0. Acquire 200 CASPER partitions into data/raw/mscallgraph/ if not already downloaded
+if ! ls data/raw/mscallgraph/partition_id=*.csv.gz >/dev/null 2>&1; then
+  python scripts/download_data.py --mode dev
+fi
+
+# 1. Bronze streaming ingestion (full 12h OSS + local CASPER shards, temp downloads in /spark-tmp on D:)
+python scripts/run_bronze.py \
+  --stream-full-oss \
+  --include-local-casper \
+  --download-dir /spark-tmp/bronze_dl \
+  --output-dir artifacts/full12h/bronze
+
+# 2. Silver metrics (PySpark 4.1.4 + Iceberg REST) + Silver calls & traces (DuckDB SQL)
+python scripts/run_silver.py \
+  --mode all \
+  --bronze-dir artifacts/full12h/bronze \
+  --output-dir artifacts/full12h/silver \
+  --report reports/data_quality/t10_silver_acceptance.json \
+  --quality-report-path reports/data_quality/data_quality_v1.md \
+  --shuffle-partitions 64 \
+  --memory-limit 6GB \
+  --scope-note full_12h_production
+
+python scripts/verify_silver.py \
+  --report reports/data_quality/t10_silver_acceptance.json \
+  --silver-dir artifacts/full12h/silver
+
+# 3. Gold out-of-core SQL aggregation (require >= 80% valid container coverage)
+python scripts/run_gold.py \
+  --silver-dir artifacts/full12h/silver \
+  --bronze-dir artifacts/full12h/bronze \
+  --output-dir artifacts/full12h/gold \
+  --min-container-coverage 0.80 \
+  --memory-limit 6GB
+
+# 4. Stage Gate T45a anti-leakage audit (must PASS before ML/Graphs)
+python scripts/run_stage_gate_t45a.py \
+  --input-dir artifacts/full12h/gold \
+  --output reports/data_quality/stage_gate_t45a.md \
+  --scope-note full_12h_production
+
+# 5. RQ1 service topology, NetworKit centrality, Burr XII MLE, Luo sensitivity & T36 telemetry association
+python scripts/run_graphs.py \
+  --input-dir artifacts/full12h/gold \
+  --output-dir artifacts/full12h/graphs \
+  --figures-dir reports/figures \
+  --tables-dir reports/tables \
+  --memory-limit 6GB \
+  --scope-note full_12h_production
+
+# 6. RQ2 causal feature ladder (A -> A_id -> B -> B_dynamic -> C)
+python scripts/run_features.py \
+  --gold-dir artifacts/full12h/gold \
+  --output-dir artifacts/full12h/features \
+  --graph-mode expanding \
+  --memory-limit 6GB
+
+# 7. RQ2 model training (Persistence, MA, Ridge, Global LightGBM)
+python scripts/run_train.py \
+  --features-dir artifacts/full12h/features \
+  --output-dir artifacts/full12h/models \
+  --n-jobs 4
+
+# 8. RQ2 evaluation, Holm-Wilcoxon, 15m block bootstrap & Stage Gate T45b
+python scripts/run_evaluate.py \
+  --predictions-dir artifacts/full12h/models \
+  --gold-dir artifacts/full12h/gold \
+  --features-dir artifacts/full12h/features \
+  --output-dir artifacts/full12h/evaluation \
+  --tables-dir reports/tables \
+  --figures-dir reports/figures \
+  --gate-report-path reports/data_quality/stage_gate_t45b.md \
+  --scope-note full_12h_production
+
+# 9. RQ3 subprocess-isolated benchmarks (DuckDB vs Pandas vs PySpark on OpenJDK 17; 5GB worker cap inside 9GB container)
+python scripts/run_benchmark.py \
+  --silver-dir artifacts/full12h/silver \
+  --gold-dir artifacts/full12h/gold \
+  --bronze-dir artifacts/full12h/bronze \
+  --output-dir artifacts/full12h/benchmarks \
+  --tables-dir reports/tables \
+  --figures-dir reports/figures \
+  --fractions 0.1 0.25 0.5 1.0 \
+  --scaling-cores 1 2 4 8 \
+  --memory-limit-gb 5 \
+  --scope-note full_12h_production
+
+# 10. Launch 4-tab Streamlit Explorer
+streamlit run dashboard/app.py --server.port 8501 --server.address 0.0.0.0
+```

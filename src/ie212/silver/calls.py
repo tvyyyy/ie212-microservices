@@ -22,7 +22,7 @@ VALID_RPCTYPES: frozenset[str] = frozenset(
     {"rpc", "mc", "http", "userDefined", "db", "mq"}
 )
 TWO_SIDED_RPCTYPES: frozenset[str] = frozenset({"rpc", "http"})
-DEFAULT_SENTINEL_TOKENS: frozenset[str] = frozenset({"", "(?)", "NAN"})
+DEFAULT_SENTINEL_TOKENS: frozenset[str] = frozenset({"", "(?)", "NAN", "NULL", "null"})
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,8 @@ class CallProcessingConfig:
 
     timestamp_tolerance_ms: int = 1000
     allow_unambiguous_endpoint_repair: bool = True
+    allow_zero_rt_known_side_pairing: bool = True
+    pair_two_sided_mq: bool = True
     sentinel_tokens: frozenset[str] = DEFAULT_SENTINEL_TOKENS
     valid_rpctypes: frozenset[str] = VALID_RPCTYPES
 
@@ -55,7 +57,7 @@ def normalize_endpoint(
         return "NAN", None, True
     raw = str(value)
     stripped = raw.strip()
-    if stripped == "" or stripped in sentinel_tokens or stripped.upper() == "NAN":
+    if stripped == "" or stripped in sentinel_tokens or stripped.upper() in {"NAN", "NULL"}:
         return raw, None, True
     return raw, stripped, False
 
@@ -160,10 +162,15 @@ def normalize_call_record(
     """Normalize a single raw MSCallGraph record while retaining raw values and lineage."""
     cfg = config or CallProcessingConfig()
 
-    traceid = str(row["traceid"]).strip()
-    rpcid = str(row["rpcid"]).strip()
-    timestamp_ms = int(row["timestamp"])
-    rpctype = str(row["rpctype"]).strip()
+    raw_tid = row.get("traceid")
+    raw_rid = row.get("rpcid")
+    traceid = "" if raw_tid is None else str(raw_tid).strip()
+    rpcid = "" if raw_rid is None else str(raw_rid).strip()
+    raw_ts = row.get("timestamp")
+    if raw_ts is None or (isinstance(raw_ts, float) and not math.isfinite(raw_ts)):
+        raise ValueError(f"Missing or non-finite timestamp in call record: {raw_ts!r}")
+    timestamp_ms = int(raw_ts)
+    rpctype = "" if row.get("rpctype") is None else str(row["rpctype"]).strip()
     interface_raw, interface_norm, interface_sentinel = normalize_endpoint(
         row.get("interface"), cfg.sentinel_tokens
     )
@@ -252,7 +259,8 @@ def _attempt_two_sided_pair(
     """Pair two distinct observations in a `(traceid, rpcid)` group if unambiguous."""
     if obs_a["rpctype"] != obs_b["rpctype"]:
         return None, "rpctype_conflict"
-    if obs_a["rpctype"] not in TWO_SIDED_RPCTYPES:
+    rpctype = obs_a["rpctype"]
+    if rpctype not in TWO_SIDED_RPCTYPES and not (rpctype == "mq" and cfg.pair_two_sided_mq):
         return None, "non_two_sided_multiplicity"
 
     if abs(obs_a["timestamp_ms"] - obs_b["timestamp_ms"]) > cfg.timestamp_tolerance_ms:
@@ -270,13 +278,66 @@ def _attempt_two_sided_pair(
     if (um_repaired or dm_repaired) and not cfg.allow_unambiguous_endpoint_repair:
         return None, "endpoint_mismatch_repair_disabled"
 
+    repaired_fields = []
+    if um_repaired:
+        repaired_fields.append("um")
+    if dm_repaired:
+        repaired_fields.append("dm")
+
+    is_self_loop = um_val is not None and dm_val is not None and um_val == dm_val
+    has_sentinel = um_val is None or dm_val is None
+
+    if rpctype == "mq":
+        rt_a = obs_a["raw_rt_ms"]
+        rt_b = obs_b["raw_rt_ms"]
+        if rt_a is None or rt_b is None:
+            return None, "mq_missing_rt"
+        if (rt_a >= 0.0 and rt_b < 0.0) or (rt_b >= 0.0 and rt_a < 0.0):
+            prod_obs = obs_a if rt_a >= 0.0 else obs_b
+            nonneg_rt = float(prod_obs["raw_rt_ms"])
+            paired_mq = {
+                "traceid": obs_a["traceid"],
+                "rpcid": obs_a["rpcid"],
+                "timestamp_ms": min(obs_a["timestamp_ms"], obs_b["timestamp_ms"]),
+                "rpctype": "mq",
+                "is_known_rpctype": obs_a["is_known_rpctype"],
+                "interface": iface_val,
+                "um": um_val,
+                "dm": dm_val,
+                "um_is_sentinel": um_val is None,
+                "dm_is_sentinel": dm_val is None,
+                "has_sentinel_endpoint": has_sentinel,
+                "is_self_loop": is_self_loop,
+                "observation_side": "paired",
+                "observation_count": 2,
+                "exact_duplicate_count": (
+                    obs_a["exact_duplicate_count"] + obs_b["exact_duplicate_count"]
+                ),
+                "raw_rt_ms": nonneg_rt,
+                "caller_rt_ms": None,
+                "callee_rt_ms": None,
+                "other_rt_ms": nonneg_rt,
+                "is_zero_rt": nonneg_rt == 0.0,
+                "is_invalid_duration": False,
+                "exclude_from_duration_summary": False,
+                "repaired_from_pair": bool(repaired_fields),
+                "repaired_fields": repaired_fields,
+                "source_refs": list(obs_a["source_refs"]) + list(obs_b["source_refs"]),
+            }
+            return paired_mq, None
+        return None, "mq_same_sign_multiplicity"
+
     sides = {obs_a["observation_side"], obs_b["observation_side"]}
-    valid_pair_sides = (
-        sides == {"caller", "callee"}
-        or sides == {"caller", "ambiguous_zero"}
-        or sides == {"callee", "ambiguous_zero"}
-        or sides == {"ambiguous_zero"}
-    )
+    if sides == {"caller", "callee"}:
+        valid_pair_sides = True
+    elif cfg.allow_zero_rt_known_side_pairing and sides in (
+        {"caller", "ambiguous_zero"},
+        {"callee", "ambiguous_zero"},
+    ):
+        valid_pair_sides = True
+    else:
+        valid_pair_sides = False
+
     if not valid_pair_sides:
         return None, f"incompatible_sides:{sorted(sides)}"
 
@@ -290,27 +351,24 @@ def _attempt_two_sided_pair(
         if obs_a["callee_rt_ms"] is not None
         else obs_b["callee_rt_ms"]
     )
-    # For unambiguous caller + ambiguous_zero (or callee + ambiguous_zero), retain 0.0 on the missing side
     if sides == {"caller", "ambiguous_zero"} and callee_rt is None:
         callee_rt = 0.0
     if sides == {"callee", "ambiguous_zero"} and caller_rt is None:
         caller_rt = 0.0
 
-    repaired_fields = []
-    if um_repaired:
-        repaired_fields.append("um")
-    if dm_repaired:
-        repaired_fields.append("dm")
-
-    is_zero_only = sides == {"ambiguous_zero"}
-    is_self_loop = um_val is not None and dm_val is not None and um_val == dm_val
-    has_sentinel = um_val is None or dm_val is None
+    # Preserve signed non-zero raw_rt_ms when pairing callee + ambiguous_zero
+    if sides == {"callee", "ambiguous_zero"}:
+        signed_raw_rt = (
+            obs_a["raw_rt_ms"] if obs_a["observation_side"] == "callee" else obs_b["raw_rt_ms"]
+        )
+    else:
+        signed_raw_rt = caller_rt if caller_rt is not None else obs_a["raw_rt_ms"]
 
     paired = {
         "traceid": obs_a["traceid"],
         "rpcid": obs_a["rpcid"],
         "timestamp_ms": min(obs_a["timestamp_ms"], obs_b["timestamp_ms"]),
-        "rpctype": obs_a["rpctype"],
+        "rpctype": rpctype,
         "is_known_rpctype": obs_a["is_known_rpctype"],
         "interface": iface_val,
         "um": um_val,
@@ -319,18 +377,18 @@ def _attempt_two_sided_pair(
         "dm_is_sentinel": dm_val is None,
         "has_sentinel_endpoint": has_sentinel,
         "is_self_loop": is_self_loop,
-        "observation_side": "paired" if not is_zero_only else "paired_zero",
+        "observation_side": "paired",
         "observation_count": 2,
         "exact_duplicate_count": (
             obs_a["exact_duplicate_count"] + obs_b["exact_duplicate_count"]
         ),
-        "raw_rt_ms": caller_rt if caller_rt is not None else obs_a["raw_rt_ms"],
+        "raw_rt_ms": signed_raw_rt,
         "caller_rt_ms": caller_rt,
         "callee_rt_ms": callee_rt,
         "other_rt_ms": None,
-        "is_zero_rt": is_zero_only or (caller_rt == 0.0) or (callee_rt == 0.0),
+        "is_zero_rt": (caller_rt == 0.0) or (callee_rt == 0.0),
         "is_invalid_duration": False,
-        "exclude_from_duration_summary": is_zero_only,
+        "exclude_from_duration_summary": False,
         "repaired_from_pair": bool(repaired_fields),
         "repaired_fields": repaired_fields,
         "source_refs": list(obs_a["source_refs"]) + list(obs_b["source_refs"]),

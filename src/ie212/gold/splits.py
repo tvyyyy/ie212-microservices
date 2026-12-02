@@ -336,3 +336,27 @@ def build_common_cohort(
         "common_cohort_split_counts": split_counts,
     }
     return step_c, loss_log
+
+
+def compute_expanding_graph_cutoffs(
+    boundaries: TemporalSplitBoundaries,
+    *,
+    initial_warmup_minutes: int = 60,
+    step_minutes: int = 60,
+    minute_ms: int = 60_000,
+) -> list[int]:
+    """Compute causal expanding pre-t graph snapshot cutoffs strictly capped at `train_end_minute`."""
+    if initial_warmup_minutes < 1 or step_minutes < 1:
+        raise ValueError("initial_warmup_minutes and step_minutes must be >= 1")
+    start_cutoff = boundaries.min_target_minute + initial_warmup_minutes * minute_ms
+    if start_cutoff > boundaries.train_end_minute:
+        return [boundaries.graph_warmup_end_minute]
+    cutoffs: list[int] = []
+    cur = start_cutoff
+    step_ms = step_minutes * minute_ms
+    while cur <= boundaries.train_end_minute:
+        cutoffs.append(cur)
+        cur += step_ms
+    if boundaries.train_end_minute not in cutoffs:
+        cutoffs.append(boundaries.train_end_minute)
+    return sorted(set(cutoffs))

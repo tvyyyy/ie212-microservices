@@ -24,9 +24,11 @@ class CentralityConfig:
 
     snapshot_name: str = "full_window"
     exclude_self_loops: bool = True
+    stateless_only: bool = False
     pagerank_damping: float = 0.85
     pagerank_tol: float = 1e-6
     pagerank_weighted: bool = True
+    distribute_sinks: bool = True
     betweenness_n_samples: int = 256
     betweenness_normalized: bool = True
     seed: int = 1217
@@ -38,7 +40,16 @@ def compute_service_centrality(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Compute Degree, PageRank, Approximate Betweenness, and K-core via NetworKit."""
     cfg = config or CentralityConfig()
-    edge_list = list(service_edges)
+    raw_edges = list(service_edges)
+    if cfg.stateless_only:
+        edge_list = [
+            e
+            for e in raw_edges
+            if not bool(e.get("is_stateful_callee", False))
+            and str(e.get("rpctype", "")).strip().lower() not in {"db", "mc"}
+        ]
+    else:
+        edge_list = raw_edges
 
     directed_edges = project_service_graph(
         edge_list,
@@ -51,7 +62,16 @@ def compute_service_centrality(
         exclude_self_loops=cfg.exclude_self_loops,
     )
 
-    nodes = sorted({e["u"] for e in directed_edges} | {e["v"] for e in directed_edges})
+    nodes = sorted(
+        {
+            str(s)
+            for e in edge_list
+            for s in (e.get("caller_service"), e.get("callee_service"))
+            if s is not None and str(s).strip() != ""
+        }
+        | {e["u"] for e in directed_edges}
+        | {e["v"] for e in directed_edges}
+    )
     node_to_idx = {svc: i for i, svc in enumerate(nodes)}
     n = len(nodes)
 
@@ -84,8 +104,16 @@ def compute_service_centrality(
         v_i = node_to_idx[e["v"]]
         g_undir.addEdge(u_i, v_i)
 
+    sink_mode = (
+        nk.centrality.SinkHandling.DistributeSinks
+        if cfg.distribute_sinks
+        else nk.centrality.SinkHandling.NoSinkHandling
+    )
     pr_scores = nk.centrality.PageRank(
-        g_dir, damp=cfg.pagerank_damping, tol=cfg.pagerank_tol
+        g_dir,
+        damp=cfg.pagerank_damping,
+        tol=cfg.pagerank_tol,
+        distributeSinks=sink_mode,
     ).run().scores()
 
     eb_samples = min(cfg.betweenness_n_samples, n)

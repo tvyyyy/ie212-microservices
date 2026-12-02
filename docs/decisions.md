@@ -128,3 +128,9 @@ Reproducibility evidence is retained locally in ignored `artifacts/pr3-compose-b
 - Rerun preserved all eight table counts and join diagnostics. Independent DuckDB checks verified unique keys, every original source offset exactly once, and all minute averages within 1e-12. No byte-identical Parquet claim is made.
 - Regression: **122/122 tests passed** on Linux Python 3.12.13. A new failure-path check ensures a replacement run invalidates an old `passed` report before catalog mutation and records failure instead of leaving stale success.
 - Full measured evidence, source hashes, transformation commit, and run ID are in `reports/data_quality/t10_silver_acceptance.json` and its Markdown summary. This supersedes the earlier T10 config-only stub status on this branch. It does not mark T13/T14, Gold, models, or full-scale data processing complete.
+
+
+### Status Update (1 December 2026)
+- All planned Week 3–4 CLIs (`run_features.py`, `run_train.py`, `run_evaluate.py`, `run_benchmark.py`) and supporting Python modules (`gold/sql_pipeline.py`, `quality/window_alignment.py`, `features/builder.py`, `models/forecasters.py`, `evaluation/metrics.py`, `benchmarks/{workloads,worker,runner}.py`, `dashboard_data.py`, `dashboard/app.py`, `docs/main.tex`) are implemented.
+- Feature ablation ladder finalized as `A -> A_id -> B -> B_dynamic -> C` with `log1p` target transform, causal `RANGE` windows, expanding pre-`t` NetworKit snapshots (`distribute_sinks=True`), true co-location contention (`coloc_other_*`), and strict T45a + T45b gates.
+- Docker volumes migrated from named C:-drive volumes to bind mounts under `${IE212_DOCKER_DATA_DIR}` (Vy's `D:` drive with 154.18 GiB free).

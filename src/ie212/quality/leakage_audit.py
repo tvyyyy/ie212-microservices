@@ -120,17 +120,12 @@ def _check_target_label_integrity(
                     f"{source} has_valid_target=True alongside target_missing_reason={missing_reason!r}"
                 )
             if y_val is not None and y_val == 0.0:
-                bad_origin_denom = (
-                    (total_mcr is not None and total_mcr <= 0.0)
-                    or label_status in {"zero_denominator", "missing_metric", "window_incompatible"}
-                )
                 svc = row.get("service_id")
                 target_row = (
                     origin_index.get((str(svc), target))
                     if (svc is not None and target is not None)
                     else None
                 )
-                bad_target_denom = False
                 if target_row is not None:
                     t_mcr = _to_finite_float(target_row.get("total_provider_rpc_mcr"))
                     t_stat = str(target_row.get("label_status") or "")
@@ -138,10 +133,22 @@ def _check_target_label_integrity(
                         (t_mcr is not None and t_mcr <= 0.0)
                         or t_stat in {"zero_denominator", "missing_metric", "window_incompatible"}
                     )
-                if bad_origin_denom or bad_target_denom or total_mcr is None:
-                    violations.append(
-                        f"{source} suspected zero-imputation on zero-MCR/missing target for service {row.get('service_id')!r} at target {target}"
+                    contradictory_valid_origin = (
+                        label_status == "valid" and (total_mcr is None or total_mcr <= 0.0)
                     )
+                    if bad_target_denom or contradictory_valid_origin:
+                        violations.append(
+                            f"{source} suspected zero-imputation on zero-MCR/missing target for service {row.get('service_id')!r} at target {target}"
+                        )
+                else:
+                    bad_origin_denom = (
+                        (total_mcr is not None and total_mcr <= 0.0)
+                        or label_status in {"zero_denominator", "missing_metric", "window_incompatible"}
+                    )
+                    if bad_origin_denom or total_mcr is None:
+                        violations.append(
+                            f"{source} suspected zero-imputation on zero-MCR/missing target for service {row.get('service_id')!r} at target {target}"
+                        )
 
     for r in label_list:
         _inspect_row(r, "labels")
@@ -429,6 +436,7 @@ def run_stage_gate_t45a_audit(
     expected_window_ms: int = 60_000,
     horizon_minutes: int = 1,
     scope_note: str = "synthetic_or_sample_validation",
+    require_non_empty: bool = False,
 ) -> dict[str, Any]:
     """Run all six P2 anti-leakage checks (T45a) and optionally write Markdown report."""
     label_list = [dict(r) for r in labels]
@@ -444,6 +452,20 @@ def run_stage_gate_t45a_audit(
     c4_ok, c4_v = _check_chronological_split_boundaries(sm_list, boundaries)
     c5_ok, c5_v = _check_train_only_warmup_isolation(train_call_list, sm_list, boundaries)
     c6_ok, c6_v = _check_forbidden_issue119_expressions(feat_list, sm_list, label_list)
+
+    if require_non_empty:
+        if not label_list:
+            c1_ok = False
+            c1_v.append("Required labels table is empty (vacuous PASS blocked)")
+        if not sm_list:
+            c2_ok = False
+            c2_v.append("Required service_minute table is empty (vacuous PASS blocked)")
+        if not call_list:
+            c3_ok = False
+            c3_v.append("Required canonical_calls table is empty (vacuous PASS blocked)")
+        if not train_call_list:
+            c5_ok = False
+            c5_v.append("Required train_only_calls table is empty (vacuous PASS blocked)")
 
     checks = {
         "target_label_integrity": {"passed": c1_ok, "violations": c1_v},
@@ -472,3 +494,255 @@ def run_stage_gate_t45a_audit(
         render_stage_gate_t45a_markdown(result, report_path=report_path)
         result["report_path"] = str(report_path)
     return result
+
+
+def _resolve_parquet_files(candidates: list[Path]) -> list[str]:
+    for cand in candidates:
+        if cand.is_file():
+            return [cand.resolve().as_posix()]
+        if cand.is_dir():
+            files = sorted(cand.rglob("*.parquet"))
+            if files:
+                return [f.resolve().as_posix() for f in files]
+    return []
+
+
+def verify_gold_parquet_dir_sql(
+    input_dir: str | Path,
+    *,
+    boundaries: TemporalSplitBoundaries | Mapping[str, Any] | None = None,
+    grid_stats: Mapping[str, Any] | None = None,
+    feature_columns: Iterable[str] = (),
+    report_path: str | Path | None = None,
+    expected_window_ms: int = 60_000,
+    horizon_minutes: int = 1,
+    scope_note: str = "full_12h_or_sample_sql",
+    memory_limit: str = "2GB",
+    require_non_empty: bool = False,
+) -> dict[str, Any]:
+    """Out-of-core DuckDB SQL implementation of T45a anti-leakage verification for large Gold datasets."""
+    import duckdb
+
+    root = Path(input_dir)
+    step_ms = int(horizon_minutes) * int(expected_window_ms)
+
+    lbl_files = _resolve_parquet_files([root / "labels.parquet", root / "labels"])
+    sm_files = _resolve_parquet_files(
+        [root / "service_minute.parquet", root / "service_minute_index.parquet", root / "service_minute"]
+    )
+    call_files = _resolve_parquet_files(
+        [
+            root / "canonical_calls.parquet",
+            root / "annotated_calls.parquet",
+            root / "calls_canonical",
+            root.parent / "silver" / "calls_canonical",
+        ]
+    )
+    train_files = _resolve_parquet_files([root / "train_only_calls.parquet", root / "train_only_calls"])
+
+    def _arr_lit(paths: list[str]) -> str:
+        return "[" + ", ".join("'" + p.replace("'", "''") + "'" for p in paths) + "]"
+
+    con = duckdb.connect(":memory:")
+    try:
+        safe_limit = str(memory_limit).replace("'", "")
+        con.execute(f"SET memory_limit = '{safe_limit}'")
+        con.execute("SET threads = 2")
+
+        counts = {"labels": 0, "service_minute": 0, "canonical_calls": 0, "train_only_calls": 0}
+        c1_v: list[str] = []
+        c2_v: list[str] = []
+        c3_v: list[str] = []
+        c4_v: list[str] = []
+        c5_v: list[str] = []
+        c6_v: list[str] = []
+
+        if lbl_files:
+            con.execute(f"CREATE TEMP VIEW v_labels AS SELECT * FROM read_parquet({_arr_lit(lbl_files)})")
+            counts["labels"] = int(con.execute("SELECT COUNT(*) FROM v_labels").fetchone()[0])
+            bad_causality = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM v_labels WHERE forecast_origin_minute IS NOT NULL AND target_minute IS NOT NULL AND target_minute <= forecast_origin_minute"
+                ).fetchone()[0]
+            )
+            if bad_causality:
+                c1_v.append(f"labels non-causal target_minute <= origin: {bad_causality}")
+            bad_gap = int(
+                con.execute(
+                    f"SELECT COUNT(*) FROM v_labels WHERE has_valid_target AND (target_minute - forecast_origin_minute) <> {step_ms}"
+                ).fetchone()[0]
+            )
+            if bad_gap:
+                c1_v.append(f"labels gap lead(1) violation != {step_ms}ms: {bad_gap}")
+            bad_y = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM v_labels WHERE has_valid_target AND (y_mean_rpc_rt_ms IS NULL OR y_mean_rpc_rt_ms < 0)"
+                ).fetchone()[0]
+            )
+            if bad_y:
+                c1_v.append(f"labels has_valid_target=True with invalid y_mean_rpc_rt_ms: {bad_y}")
+            bad_reason = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM v_labels WHERE has_valid_target AND target_missing_reason IS NOT NULL AND target_missing_reason <> ''"
+                ).fetchone()[0]
+            )
+            if bad_reason:
+                c1_v.append(f"labels has_valid_target=True alongside target_missing_reason: {bad_reason}")
+            zero_imp = int(
+                con.execute(
+                    """
+                    SELECT COUNT(*) FROM v_labels l
+                    LEFT JOIN v_labels t
+                      ON l.service_id = t.service_id AND l.target_minute = t.forecast_origin_minute
+                    WHERE l.has_valid_target AND l.y_mean_rpc_rt_ms = 0.0
+                      AND (
+                        (t.forecast_origin_minute IS NOT NULL AND (t.total_provider_rpc_mcr <= 0 OR COALESCE(t.label_status, '') IN ('zero_denominator', 'missing_metric', 'window_incompatible')))
+                        OR (t.forecast_origin_minute IS NOT NULL AND COALESCE(l.label_status, '') = 'valid' AND (l.total_provider_rpc_mcr IS NULL OR l.total_provider_rpc_mcr <= 0))
+                        OR (t.forecast_origin_minute IS NULL AND (l.total_provider_rpc_mcr IS NULL OR l.total_provider_rpc_mcr <= 0 OR COALESCE(l.label_status, '') IN ('zero_denominator', 'missing_metric', 'window_incompatible')))
+                      )
+                    """
+                ).fetchone()[0]
+            )
+            if zero_imp:
+                c1_v.append(f"labels suspected zero-imputation on zero-MCR/missing target: {zero_imp}")
+        elif require_non_empty:
+            c1_v.append("Required labels table is missing/empty (vacuous PASS blocked)")
+
+        if sm_files:
+            con.execute(f"CREATE TEMP VIEW v_sm AS SELECT * FROM read_parquet({_arr_lit(sm_files)})")
+            counts["service_minute"] = int(con.execute("SELECT COUNT(*) FROM v_sm").fetchone()[0])
+            sm_cols = {r[0] for r in con.execute("DESCRIBE v_sm").fetchall()}
+            mcol = "minute_ts" if "minute_ts" in sm_cols else "forecast_origin_minute"
+            dup_cnt = int(
+                con.execute(
+                    f"SELECT COUNT(*) FROM (SELECT service_id, {mcol} FROM v_sm GROUP BY 1, 2 HAVING COUNT(*) > 1)"
+                ).fetchone()[0]
+            )
+            if dup_cnt:
+                c2_v.append(f"Duplicate (service_id, minute_ts) keys in service_minute: {dup_cnt}")
+            off_grid = int(
+                con.execute(f"SELECT COUNT(*) FROM v_sm WHERE {mcol} % {expected_window_ms} <> 0").fetchone()[0]
+            )
+            if off_grid:
+                c2_v.append(f"Off-grid minute_ts values in service_minute: {off_grid}")
+            if {"has_valid_target", "target_minute", "forecast_origin_minute"}.issubset(sm_cols):
+                sm_bad_c = int(
+                    con.execute(
+                        "SELECT COUNT(*) FROM v_sm WHERE forecast_origin_minute >= target_minute"
+                    ).fetchone()[0]
+                )
+                if sm_bad_c:
+                    c4_v.append(f"service_minute forecast_origin_minute >= target_minute: {sm_bad_c}")
+            if "split" in sm_cols and "target_minute" in sm_cols:
+                split_stats = con.execute(
+                    "SELECT split, MIN(target_minute), MAX(target_minute) FROM v_sm WHERE split IS NOT NULL GROUP BY split"
+                ).fetchall()
+                by_sp = {r[0]: (int(r[1]), int(r[2])) for r in split_stats}
+                wu = _get_boundary_value(boundaries, "graph_warmup_end_minute")
+                te = _get_boundary_value(boundaries, "train_end_minute")
+                ve = _get_boundary_value(boundaries, "val_end_minute")
+                if wu is not None and "train_warmup" in by_sp and by_sp["train_warmup"][1] > wu:
+                    c4_v.append(f"train_warmup max {by_sp['train_warmup'][1]} > warmup_end {wu}")
+                if wu is not None and te is not None and "train" in by_sp and (by_sp["train"][0] <= wu or by_sp["train"][1] > te):
+                    c4_v.append(f"train outside ({wu}, {te}]")
+                if te is not None and ve is not None and "validation" in by_sp and (by_sp["validation"][0] <= te or by_sp["validation"][1] > ve):
+                    c4_v.append(f"validation outside ({te}, {ve}]")
+                if ve is not None and "test" in by_sp and by_sp["test"][0] <= ve:
+                    c4_v.append(f"test min {by_sp['test'][0]} <= val_end {ve}")
+                ordered = [s for s in ("train_warmup", "train", "validation", "test") if s in by_sp]
+                for idx in range(len(ordered) - 1):
+                    s1, s2 = ordered[idx], ordered[idx + 1]
+                    if by_sp[s1][1] >= by_sp[s2][0]:
+                        c4_v.append(f"Chronological split overlap between {s1} and {s2}")
+            for col in sm_cols:
+                norm = " ".join(col.strip().lower().split())
+                if "node_cpu_usage - sum(instance_cpu_usage)" in norm or _FORBIDDEN_CPU_SUBTRACT_RE.search(norm):
+                    c6_v.append(f"Forbidden Alibaba Issue #119 expression detected: {col!r}")
+        elif require_non_empty:
+            c2_v.append("Required service_minute table is missing/empty (vacuous PASS blocked)")
+
+        if grid_stats is not None:
+            rmf = _to_finite_float(grid_stats.get("row_multiplication_factor"))
+            if rmf is not None and abs(rmf - 1.0) > 1e-9:
+                c2_v.append(f"grid_stats row_multiplication_factor={rmf} != 1.0")
+            if grid_stats.get("is_unique_service_minute") is False:
+                c2_v.append("grid_stats.is_unique_service_minute is False")
+
+        if call_files:
+            con.execute(f"CREATE TEMP VIEW v_calls AS SELECT * FROM read_parquet({_arr_lit(call_files)})")
+            counts["canonical_calls"] = int(con.execute("SELECT COUNT(*) FROM v_calls").fetchone()[0])
+            c_cols = {r[0] for r in con.execute("DESCRIBE v_calls").fetchall()}
+            dup_calls = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM (SELECT TRIM(traceid), TRIM(rpcid) FROM v_calls WHERE traceid IS NOT NULL AND rpcid IS NOT NULL GROUP BY 1, 2 HAVING COUNT(*) > 1)"
+                ).fetchone()[0]
+            )
+            if dup_calls:
+                c3_v.append(f"Un-deduplicated canonical_calls: {dup_calls} duplicate (traceid, rpcid) keys")
+            rt_col = "raw_rt_ms" if "raw_rt_ms" in c_cols else "rt"
+            if {"rpctype", rt_col, "callee_rt_ms", "is_invalid_duration"}.issubset(c_cols):
+                bad_mq = int(
+                    con.execute(
+                        f"SELECT COUNT(*) FROM v_calls WHERE rpctype = 'mq' AND {rt_col} < 0 AND (callee_rt_ms IS NOT NULL OR NOT is_invalid_duration)"
+                    ).fetchone()[0]
+                )
+                if bad_mq:
+                    c3_v.append(f"Negative mq RT misclassified as callee or missing flag: {bad_mq}")
+                bad_ss = int(
+                    con.execute(
+                        "SELECT COUNT(*) FROM v_calls WHERE rpctype NOT IN ('rpc', 'http') AND callee_rt_ms IS NOT NULL"
+                    ).fetchone()[0]
+                )
+                if bad_ss:
+                    c3_v.append(f"Non-two-sided rpctype carrying callee_rt_ms: {bad_ss}")
+        elif require_non_empty:
+            c3_v.append("Required canonical_calls table is missing/empty (vacuous PASS blocked)")
+
+        if train_files:
+            con.execute(f"CREATE TEMP VIEW v_tcalls AS SELECT * FROM read_parquet({_arr_lit(train_files)})")
+            counts["train_only_calls"] = int(con.execute("SELECT COUNT(*) FROM v_tcalls").fetchone()[0])
+            tc_cols = {r[0] for r in con.execute("DESCRIBE v_tcalls").fetchall()}
+            ts_col = "timestamp_ms" if "timestamp_ms" in tc_cols else "timestamp"
+            cutoff = _get_boundary_value(boundaries, "graph_warmup_end_minute")
+            if cutoff is None and sm_files:
+                row = con.execute("SELECT MAX(target_minute) FROM v_sm WHERE split = 'train_warmup'").fetchone()
+                if row and row[0] is not None:
+                    cutoff = int(row[0])
+            if cutoff is not None:
+                leaked = int(
+                    con.execute(f"SELECT COUNT(*) FROM v_tcalls WHERE {ts_col} IS NULL OR {ts_col} >= {cutoff}").fetchone()[0]
+                )
+                if leaked:
+                    c5_v.append(f"train_only_calls leaked or invalid timestamps >= {cutoff}: {leaked}")
+        elif require_non_empty:
+            c5_v.append("Required train_only_calls table is missing/empty (vacuous PASS blocked)")
+
+        for expr in feature_columns:
+            norm = " ".join(str(expr).strip().lower().split())
+            if "node_cpu_usage - sum(instance_cpu_usage)" in norm or _FORBIDDEN_CPU_SUBTRACT_RE.search(norm):
+                c6_v.append(f"Forbidden Alibaba Issue #119 expression detected: {expr!r}")
+
+        checks = {
+            "target_label_integrity": {"passed": len(c1_v) == 0, "violations": c1_v},
+            "alignment_and_unique_grid": {"passed": len(c2_v) == 0, "violations": c2_v},
+            "call_dedup_and_mq_semantics": {"passed": len(c3_v) == 0, "violations": c3_v},
+            "chronological_split_boundaries": {"passed": len(c4_v) == 0, "violations": c4_v},
+            "train_only_warmup_isolation": {"passed": len(c5_v) == 0, "violations": c5_v},
+            "forbidden_issue119_expressions": {"passed": len(c6_v) == 0, "violations": c6_v},
+        }
+        all_passed = all(c["passed"] for c in checks.values())
+        result = {
+            "stage": "stage_gate_t45a",
+            "status": "PASS" if all_passed else "FAIL",
+            "passed": all_passed,
+            "all_passed": all_passed,
+            "scope_note": scope_note,
+            "counts": counts,
+            "checks": checks,
+        }
+        if report_path is not None:
+            render_stage_gate_t45a_markdown(result, report_path=report_path)
+            result["report_path"] = str(report_path)
+        return result
+    finally:
+        con.close()

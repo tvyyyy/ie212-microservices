@@ -11,6 +11,7 @@ target:
   zero_denominator_policy: "null_unlabeled"
   forbid_zero_imputation: true
   forbid_unweighted_container_mean: true
+  min_container_coverage: 0.80
 
 temporal_split:
   strategy: "chronological_by_target_minute"
@@ -34,6 +35,11 @@ train_only_graph:
   warmup_minutes: 180
   warmup_fraction_fallback: 0.35
 
+expanding_graph:
+  enabled: true
+  initial_warmup_minutes: 60
+  step_minutes: 60
+
 feature_sets:
   A:
     description: "Service history: lagged latency, traffic, own container CPU/memory, and rolling windows."
@@ -45,6 +51,15 @@ feature_sets:
       - "provider_rpc_mcr"
       - "instance_cpu_usage"
       - "instance_memory_usage"
+
+  A_id:
+    extends: "A"
+    description: "A + static service identity control (service_id and Train-only historical service stats)."
+    categorical_columns: ["service_id"]
+    train_summary_columns:
+      - "train_service_mean_rt"
+      - "train_service_std_rt"
+      - "train_service_mean_mcr"
 
   B:
     extends: "A"
@@ -63,6 +78,7 @@ feature_sets:
         damping: 0.85
         tolerance: 1.0e-6                  # additive from fd3a6ba graphs.pagerank
         weighted: true
+        distribute_sinks: true
       estimate_betweenness:
         directed: true
         n_samples: 256
@@ -74,15 +90,32 @@ feature_sets:
         projection: "simple_undirected"    # additive from fd3a6ba graphs.kcore
         remove_self_loops: true
 
-  C:
+  B_dynamic:
     extends: "B"
-    description: "B + host load and co-located container activity excluding own container/service."
+    description: "B + dynamic 1-hop upstream caller MCR and downstream callee RT propagation at origin minute t."
+    propagation_columns:
+      - "upstream_weighted_mcr_t"
+      - "upstream_mcr_delta_1m"
+      - "upstream_active_callers"
+      - "downstream_weighted_rt_t"
+      - "downstream_rt_delta_1m"
+      - "downstream_max_rt_zscore"
+      - "downstream_active_callees"
+
+  C:
+    extends: "B_dynamic"
+    description: "B_dynamic + host load and co-located container activity excluding own container/service."
     host_aggregation_key: ["nodeid", "minute_bucket"]
     exclude_self_container: true
     exclude_self_service: true
     host_to_service_weighting: "container_count_weighted"
     require_30s_to_60s_alignment: true
     alignment_window_rule: "minute_t_00s_and_30s_only"
+    neighbor_columns:
+      - "coloc_other_cpu_sum"
+      - "coloc_other_mem_sum"
+      - "coloc_other_container_count"
+      - "coloc_other_service_count"
     forbidden_expressions:
       - "node_cpu_usage - sum(instance_cpu_usage)"
     forbidden_reason: "Alibaba Issue #119: Node bare-metal capacity denominator is incompatible with container quota denominator."

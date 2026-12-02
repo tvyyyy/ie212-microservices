@@ -1,6 +1,8 @@
 # RQ2 forecasting models, tuning budget, evaluation metrics, ablation stats, and conditional extensions.
 run:
   seed: 1217
+  target_transform: "log1p"
+  min_service_test_samples: 20
   artifacts_models_dir: "artifacts/models"
   artifacts_predictions_dir: "artifacts/predictions"
   reports_tables_dir: "reports/tables"
@@ -29,7 +31,7 @@ models:
 
   ridge:
     enabled: true
-    feature_sets: ["A", "B", "C"]
+    feature_sets: ["A", "A_id", "B", "B_dynamic", "C"]
     preprocessing:
       imputer: "median"
       scaler: "standard"
@@ -38,7 +40,7 @@ models:
 
   lightgbm:
     enabled: true
-    feature_sets: ["A", "B", "C"]
+    feature_sets: ["A", "A_id", "B", "B_dynamic", "C"]
     fixed_params:
       objective: "regression_l1"
       random_state: 1217
@@ -49,6 +51,7 @@ models:
       selection_split: "validation"
       selection_metric: "mae"
       max_trials: 30
+      early_stopping_rounds: 30
       equal_budget_across_feature_sets: true
       search_space:
         num_leaves: [15, 31, 63]
@@ -61,10 +64,15 @@ models:
 evaluation:
   primary_metrics: ["MAE", "RMSE"]
   aggregations: ["pooled", "per_service_macro"]
+  regimes: ["all", "spike_top_5pct"]
+  spike_quantile: 0.95
   ablation:
     pairs:
+      - ["A", "A_id"]
+      - ["A_id", "B"]
       - ["A", "B"]
-      - ["B", "C"]
+      - ["B", "B_dynamic"]
+      - ["B_dynamic", "C"]
       - ["A", "C"]
     delta_formula: "metric_baseline - metric_extended"
     statistical_tests:
@@ -73,16 +81,22 @@ evaluation:
       alpha: 0.05
       compute_effect_size: true
       paired_unit: "service_id"
+      block_bootstrap:
+        enabled: true
+        block_size_minutes: 15
+        n_resamples: 500
 
 conditional_extensions:
   p95_call_latency:
-    enabled: false
-    source_table: "silver.ms_call_graph"
+    enabled: true
+    cohort_mode: "super_services"
+    source_table: "silver.calls_canonical"
     min_calls_per_service_minute: 20
     min_coverage_ratio: 0.50
     forbid_deriving_from_container_mean: true
   latency_threshold_alerts:
-    enabled: false
+    enabled: true
     terminology: "hypothetical_slo_threshold"
     forbid_claiming_alibaba_sla: true
+    alert_quantile: 0.90
     metrics: ["PR-AUC", "precision", "recall", "F1", "alert_rate"]

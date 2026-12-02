@@ -17,10 +17,11 @@ from typing import Any, Iterable, Mapping
 
 TARGET_RT_METRIC = "providerRPC_RT"
 TARGET_WEIGHT_METRIC = "providerRPC_MCR"
+_SENTINEL_IDENTIFIERS: frozenset[str] = frozenset({"", "(?)", "NAN", "NULL", "null", "None"})
 
 
 def _is_finite_number(val: Any) -> bool:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return False
     try:
         fval = float(val)
@@ -33,6 +34,7 @@ def compute_service_minute_labels(
     metric_rows: Iterable[Mapping[str, Any]],
     expected_window_ms: int = 60_000,
     horizon_minutes: int = 1,
+    min_container_coverage: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Compute service-minute weighted mean RT and strict `t + horizon` targets."""
     # Group container-minute observations from long MSRTQps rows
@@ -40,10 +42,25 @@ def compute_service_minute_labels(
     incompatible_windows: dict[tuple[str, int], int] = defaultdict(int)
 
     for row in metric_rows:
-        msname = str(row["msname"])
-        msinstanceid = str(row["msinstanceid"])
-        ts = int(row["timestamp"])
-        metric = str(row["metric"])
+        if bool(row.get("http_metric_suspect", False)):
+            continue
+        raw_ms = row.get("msname")
+        raw_inst = row.get("msinstanceid")
+        raw_ts = row.get("timestamp")
+        raw_metric = row.get("metric")
+        if raw_ms is None or raw_inst is None or raw_ts is None or raw_metric is None:
+            continue
+        msname = str(raw_ms).strip()
+        msinstanceid = str(raw_inst).strip()
+        if msname in _SENTINEL_IDENTIFIERS or msinstanceid in _SENTINEL_IDENTIFIERS:
+            continue
+        if isinstance(raw_ts, bool):
+            continue
+        try:
+            ts = int(raw_ts)
+        except (TypeError, ValueError):
+            continue
+        metric = str(raw_metric).strip()
         if metric not in (TARGET_RT_METRIC, TARGET_WEIGHT_METRIC):
             continue
 
@@ -94,9 +111,18 @@ def compute_service_minute_labels(
             weighted_den += q
             valid_containers += 1
 
+        total_eligible_containers = valid_containers + dropped_containers
+        container_coverage_ratio = (
+            valid_containers / total_eligible_containers if total_eligible_containers > 0 else 0.0
+        )
+
         if weighted_den > 0.0 and valid_containers > 0:
-            mean_rt_ms: float | None = weighted_num / weighted_den
-            label_status = "valid"
+            if min_container_coverage > 0.0 and container_coverage_ratio < min_container_coverage:
+                mean_rt_ms = None
+                label_status = "low_container_coverage"
+            else:
+                mean_rt_ms = weighted_num / weighted_den
+                label_status = "valid"
         elif zero_mcr_containers > 0 and valid_containers == 0 and dropped_containers == 0:
             mean_rt_ms = None
             label_status = "zero_denominator"
@@ -115,6 +141,7 @@ def compute_service_minute_labels(
             "valid_container_count": valid_containers,
             "zero_mcr_container_count": zero_mcr_containers,
             "dropped_container_count": dropped_containers,
+            "container_coverage_ratio": container_coverage_ratio,
             "incompatible_window_count": incompat_count,
             "label_status": label_status,
         }

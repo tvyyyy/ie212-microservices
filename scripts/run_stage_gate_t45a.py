@@ -18,7 +18,7 @@ from ie212.config import (
     load_project_configs,
     validate_features_config,
 )
-from ie212.quality.leakage_audit import run_stage_gate_t45a_audit
+from ie212.quality.leakage_audit import verify_gold_parquet_dir_sql
 
 STAGE = "stage_gate_t45a"
 DEFAULT_CONFIG = "configs/features.yaml"
@@ -72,6 +72,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--scope-note",
         default="synthetic_or_sample_validation",
         help="Provenance scope note for the T45a audit report.",
+    )
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Allow missing Gold tables without failing (not recommended for production gates).",
     )
     return parser
 
@@ -138,51 +143,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         report_path = Path(DEFAULT_REPORT_PATH)
 
-    con = duckdb.connect(":memory:")
-    try:
-        labels = _read_parquet_rows(con, [input_dir / "labels.parquet", input_dir / "labels"])
-        service_minute = _read_parquet_rows(
-            con,
-            [
-                input_dir / "service_minute.parquet",
-                input_dir / "service_minute_index.parquet",
-                input_dir / "service_minute",
-            ],
-        )
-        canonical_calls = _read_parquet_rows(
-            con,
-            [
-                input_dir / "canonical_calls.parquet",
-                input_dir / "annotated_calls.parquet",
-                input_dir / "calls_canonical",
-                input_dir.parent / "silver" / "calls_canonical",
-            ],
-        )
-        train_only_calls = _read_parquet_rows(
-            con,
-            [input_dir / "train_only_calls.parquet", input_dir / "train_only_calls"],
-        )
-    finally:
-        con.close()
-
     boundaries = _load_optional_json(input_dir / "split_boundaries.json")
     grid_stats = _load_optional_json(input_dir / "grid_stats.json")
 
     target_cfg = stage_cfg.get("target", {})
     expected_window_ms = int(target_cfg.get("expected_window_ms", 60_000))
     horizon_minutes = int(target_cfg.get("horizon_minutes", 1))
+    memory_limit = str(project_configs.get("lakehouse", {}).get("duckdb", {}).get("memory_limit", "2GB"))
 
-    result = run_stage_gate_t45a_audit(
-        labels=labels,
-        service_minute_rows=service_minute,
-        grid_stats=grid_stats,
-        canonical_calls=canonical_calls,
-        train_only_calls=train_only_calls,
+    result = verify_gold_parquet_dir_sql(
+        input_dir,
         boundaries=boundaries,
+        grid_stats=grid_stats,
         report_path=report_path,
         expected_window_ms=expected_window_ms,
         horizon_minutes=horizon_minutes,
         scope_note=args.scope_note,
+        memory_limit=memory_limit,
+        require_non_empty=not args.allow_empty,
     )
 
     print(json.dumps(result, indent=2))
