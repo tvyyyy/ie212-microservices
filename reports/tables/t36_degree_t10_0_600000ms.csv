@@ -1,0 +1,3 @@
+degree_tier,graph_services,telemetry_services,matched_services,tier_services,min_degree,rt_services,cpu_services,mem_services,median_service_mcr,median_service_rt_ms,median_service_cpu,median_service_mem
+top_10pct,4807,1213,480,48,31,47,48,48,9540.945,18.106840533400717,0.15816549871863927,0.7059329274763388
+other_90pct,4807,1213,480,432,1,420,432,432,700.8108333333333,12.667540770625143,0.11859982757494698,0.6433193030811493

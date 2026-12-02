@@ -1,0 +1,18 @@
+\section{Vị trí trong đồ thị, tải và độ trễ}
+Trong 10 phút đầu (\(0 \le t < 600\,000\) ms), nhóm lấy toàn bộ 200 phân vùng CASPER đã chọn và ghép với telemetry của lượt Silver \texttt{t10\_20261125T190326Z}. Sau khi bỏ cạnh tự nối và đầu mút chưa biết, đồ thị có 4.807 dịch vụ. Có 1.213 dịch vụ có tải provider RPC hợp lệ, trong đó 480 dịch vụ xuất hiện trên đồ thị. Độ phủ là 10,0\% từ phía đồ thị và 39,6\% từ phía telemetry. Hai tỷ lệ cùng dùng tử số 480 nhưng trả lời hai câu hỏi khác nhau.
+
+Trên 480 dịch vụ ghép được, nhóm xếp theo tổng bậc vào và bậc ra của các cạnh có hướng phân biệt. Nhiều quan sát của cùng một cạnh chỉ đóng góp một lần cho mỗi chiều. Khi đồng hạng, mã dịch vụ xác định thứ tự. Mỗi dịch vụ được tính trung bình theo các phút có số đo; bảng dưới trình bày trung vị giữa các dịch vụ trong mỗi nhóm. RT từng phút được gia quyền theo tải của các container có cặp tải--RT hợp lệ. CPU và bộ nhớ giữ theo tỷ lệ sử dụng trên quota container của dữ liệu nguồn.
+
+\begin{center}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Nhóm theo bậc & Số dịch vụ & Tải (gọi/s) & RT (ms) & CPU & Bộ nhớ\\
+\midrule
+10\% đứng đầu & 48 & 9.540,95 & 18,11 & 0,1582 & 0,7059\\
+90\% còn lại & 432 & 700,81 & 12,67 & 0,1186 & 0,6433\\
+\bottomrule
+\end{tabular}
+\end{center}
+Trong cohort ghép được, tải trung vị ở nhóm đầu cao gấp 13,6 lần; chênh lệch RT trung vị là 5,44 ms. RT quan sát được ở 47/48 và 420/432 dịch vụ; CPU và bộ nhớ có số đo cho cả 480. Khoảng cách về tải lớn hơn nhiều so với khoảng cách về RT. Kết quả phù hợp với khả năng một dịch vụ có nhiều láng giềng phục vụ nhiều yêu cầu nhưng vẫn duy trì độ trễ tương đối thấp. Phân tích mô tả này chưa kiểm soát loại dịch vụ, số replica hay quota. Truy vấn \path{scripts/t36_observed_degree_sample.sql} tái lập bảng \path{reports/tables/t36_degree_t10_0_600000ms.csv}.
+
+Phép phân tầng toàn cửa sổ sử dụng PageRank trên đồ thị Gold và công bố cả Spearman lẫn giá trị \(p\) sau hiệu chỉnh Holm. Khác biệt về cửa sổ, tập ghép và thước đo centrality giới hạn việc so sánh trực tiếp với hai nhóm theo bậc ở trên. Phần sai số dự báo dùng khóa dịch vụ--phút ở tập Test. Bảng \path{rq2_test_errors_by_service.csv} ghi mô hình, cấu hình đặc trưng, số phút, MAE, RMSE, điều kiện vào trung bình theo dịch vụ và trạng thái T45b. Hai mô hình cần được so trên cùng dịch vụ và cùng các phút Test.

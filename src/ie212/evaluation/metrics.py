@@ -501,16 +501,21 @@ def evaluate_rq2_predictions(
     min_svc_fallback = eff_min_svc_samples != min_svc_samples
 
     metric_rows: list[dict[str, Any]] = []
+    service_errors = []
     grouped = test_df.groupby(["model_name", "feature_set"], sort=True)
     for (model_name, feature_set), sub in grouped:
         pooled = _compute_regression_metrics(sub["y_true"].to_numpy(), sub["y_pred"].to_numpy())
         per_svc_maes: list[float] = []
         per_svc_rmses: list[float] = []
         eligible_services = 0
-        for _, gsvc in sub.groupby("service_id"):
+        for service_id, gsvc in sub.groupby("service_id"):
+            m_s = _compute_regression_metrics(gsvc["y_true"].to_numpy(), gsvc["y_pred"].to_numpy())
+            service_errors.append((
+                model_name, feature_set, service_id, len(gsvc), m_s["mae"], m_s["rmse"],
+                len(gsvc) >= eff_min_svc_samples, scope_note, t45b["passed"],
+            ))
             if len(gsvc) >= eff_min_svc_samples:
                 eligible_services += 1
-                m_s = _compute_regression_metrics(gsvc["y_true"].to_numpy(), gsvc["y_pred"].to_numpy())
                 per_svc_maes.append(m_s["mae"])
                 per_svc_rmses.append(m_s["rmse"])
         macro_mae = float(np.mean(per_svc_maes)) if per_svc_maes else pooled["mae"]
@@ -538,6 +543,13 @@ def evaluate_rq2_predictions(
         )
 
     # Ablation statistical tests
+    service_error_path = tab_root / "rq2_test_errors_by_service.csv"
+    with service_error_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(("model_name", "feature_set", "service_id", "test_rows", "mae_ms",
+                         "rmse_ms", "eligible_for_macro", "scope_note", "t45b_passed"))
+        writer.writerows(service_errors)
+
     ab_cfg = eval_cfg.get("ablation", {})
     pairs = [tuple(p) for p in ab_cfg.get("pairs", [["A", "A_id"], ["A_id", "B"], ["A", "B"], ["B", "B_dynamic"], ["B_dynamic", "C"], ["A", "C"]])]
     stat_cfg = ab_cfg.get("statistical_tests", {})
@@ -801,6 +813,7 @@ def evaluate_rq2_predictions(
         "super_service_extension": super_svc,
         "artifacts": {
             "metrics_csv": str(metrics_csv),
+            "service_error_csv": str(service_error_path),
             "metrics_tex": str(metrics_tex),
             "ablation_csv": str(ablation_csv),
             "ablation_tex": str(ablation_tex),

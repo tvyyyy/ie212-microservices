@@ -154,6 +154,15 @@ def test_train_evaluate_t45b_and_super_service_extension(tmp_path: Path) -> None
 
     # Verify T45b detects mismatched common cohort rows across feature sets
     preds_df = pd.read_parquet(models_dir / "predictions.parquet")
+    errors = pd.read_csv(eval_sum["artifacts"]["service_error_csv"])
+    reference = preds_df.query("split == 'test'").copy()
+    reference["absolute_error"] = (reference["y_pred"] - reference["y_true"]).abs()
+    keys = ["model_name", "feature_set", "service_id"]
+    expected = reference.groupby(keys)["absolute_error"].agg(["size", "mean"])
+    actual = errors.set_index(keys).sort_index()
+    pd.testing.assert_index_equal(actual.index, expected.index)
+    np.testing.assert_array_equal(actual["test_rows"], expected["size"])
+    np.testing.assert_allclose(actual["mae_ms"], expected["mean"])
     tampered = preds_df.loc[~((preds_df["model_name"] == "lightgbm") & (preds_df["feature_set"] == "C") & (preds_df["service_id"] == "gateway"))].copy()
     gate_fail = run_stage_gate_t45b(tampered)
     assert gate_fail["passed"] is False
