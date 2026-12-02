@@ -154,6 +154,12 @@ def test_train_evaluate_t45b_and_super_service_extension(tmp_path: Path) -> None
 
     # Verify T45b detects mismatched common cohort rows across feature sets
     preds_df = pd.read_parquet(models_dir / "predictions.parquet")
+    assert set(cfgs["experiments"]["run"]["prediction_columns"]) <= set(preds_df)
+    assert set(preds_df["run_id"]) == {train_sum["run_id"]}
+    assert train_sum["run_id"]
+    np.testing.assert_array_equal(preds_df["y_true"], preds_df["y_true_mean_rpc_rt_ms"])
+    np.testing.assert_array_equal(preds_df["y_pred"], preds_df["y_pred_mean_rpc_rt_ms"])
+    assert all(f["has_valid_target"] and not f["is_train_warmup"] for f in preds_df["quality_flags"])
     errors = pd.read_csv(eval_sum["artifacts"]["service_error_csv"])
     reference = preds_df.query("split == 'test'").copy()
     reference["absolute_error"] = (reference["y_pred"] - reference["y_true"]).abs()

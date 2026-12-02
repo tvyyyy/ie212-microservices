@@ -71,6 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Train/evaluate strictly on the A/B/C common cohort (default: True).",
     )
+    parser.add_argument("--run-id", help="Identifier shared by prediction rows and training_summary.json.")
     return parser
 
 
@@ -111,6 +112,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             features_dir=features_dir,
             output_dir=output_dir,
             experiments_cfg=stage_cfg,
+            run_id=args.run_id,
             max_trials_override=args.max_trials,
             n_jobs_override=args.n_jobs,
             cohort_only=args.cohort_only,

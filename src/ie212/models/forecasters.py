@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+from uuid import uuid4
 
 import lightgbm as lgb
 import numpy as np
@@ -363,6 +364,7 @@ def train_rq2_models_from_features(
     n_jobs_override: int | None = None,
     cohort_only: bool = True,
     compression: str = "zstd",
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Train baselines, Ridge, and Global LightGBM across A, A_id, B, B_dynamic, C."""
     feat_root = Path(features_dir)
@@ -409,6 +411,10 @@ def train_rq2_models_from_features(
         )
 
     eval_eval_df = df.loc[df["split"].isin(["validation", "test"])].copy()
+    if run_id is None:
+        run_id = f"train_{uuid4().hex}"
+    elif not run_id.strip():
+        raise ValueError("run_id must contain a non-whitespace character")
     run_cfg = experiments_cfg.get("run", {})
     models_cfg = experiments_cfg.get("models", {})
     seed = int(run_cfg.get("seed", 1217))
@@ -521,10 +527,21 @@ def train_rq2_models_from_features(
             for row in lm.feature_importances():
                 importance_rows.append({"model_name": "lightgbm", "feature_set": fset, **row})
 
-    all_preds_df = pd.concat(pred_frames, ignore_index=True) if pred_frames else pd.DataFrame()
     pred_path = out_root / "predictions.parquet"
-    if len(all_preds_df) > 0:
-        table = pa.Table.from_pandas(all_preds_df, preserve_index=False)
+    if pred_frames:
+        flag_names = ["has_valid_target", "is_train_warmup", "has_features_a", "has_features_b", "has_features_c"]
+        quality_flags = pa.StructArray.from_arrays(
+            [pa.array(eval_eval_df.get(name), type=pa.bool_()) if name in eval_eval_df
+             else pa.nulls(len(eval_eval_df), type=pa.bool_()) for name in flag_names],
+            names=flag_names,
+        )
+        batches = []
+        for frame in pred_frames:
+            table = pa.Table.from_pandas(frame.assign(run_id=run_id), preserve_index=False)
+            table = table.append_column("y_true_mean_rpc_rt_ms", table["y_true"])
+            table = table.append_column("y_pred_mean_rpc_rt_ms", table["y_pred"])
+            batches.append(table.append_column("quality_flags", quality_flags))
+        table = pa.concat_tables(batches)
         pq.write_table(table, pred_path, compression=compression)
 
     imp_path = out_root / "feature_importances.csv"
@@ -547,6 +564,7 @@ def train_rq2_models_from_features(
 
     summary = {
         "stage": "train",
+        "run_id": run_id,
         "status": "completed",
         "seed": seed,
         "target_transform": target_transform,
