@@ -1,0 +1,2 @@
+source_partitions,raw_rows,rows_with_trace_id,distinct_traces,cross_partition_traces,median_rows_per_trace,p95_rows_per_trace,p99_rows_per_trace,max_rows_per_trace
+200,99716385,99716385,2082546,0,12,211,456,36026
