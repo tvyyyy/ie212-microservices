@@ -12,7 +12,11 @@ import pyarrow.parquet as pq
 import pytest
 
 from ie212.config import load_project_configs
-from ie212.evaluation.metrics import evaluate_rq2_predictions, run_stage_gate_t45b
+from ie212.evaluation.metrics import (
+    evaluate_rq2_predictions,
+    evaluate_super_service_p95_and_alerts,
+    run_stage_gate_t45b,
+)
 from ie212.features.builder import build_feature_sets_from_gold
 from ie212.gold.sql_pipeline import run_gold_sql_pipeline
 from ie212.models.forecasters import GlobalLightGBMForecaster, train_rq2_models_from_features
@@ -188,3 +192,59 @@ def test_lightgbm_cannot_select_trials_on_train_when_validation_is_empty():
     with pytest.raises(ValueError, match="nonempty validation split"):
         model.fit(train, train.iloc[:0])
     assert model.trials_evaluated == 0
+
+
+def test_super_service_p95_enforces_rpc_only_and_train_only_selection(tmp_path: Path) -> None:
+    gold, features = _build_rq2_dataset(tmp_path, n_minutes=32, calls_per_min=5)
+    cfgs = load_project_configs(REPO_ROOT / "configs", dotenv_path=REPO_ROOT / ".env.none", environ={})
+    feat_df = pd.read_parquet(features / "features_table.parquet")
+    test_mins = sorted(feat_df.loc[feat_df["split"] == "test", "target_minute"].unique().tolist())
+
+    # Inject heavy `mc` calls across all minutes for `auth` (should be excluded by rpctype='rpc')
+    # and heavy `rpc` calls ONLY in Test minutes for `gateway` (should be excluded by Train-only selection)
+    calls_path = gold / "canonical_calls.parquet"
+    base_calls = pq.read_table(calls_path).to_pylist()
+    extra_calls = list(base_calls)
+    for m in range(32):
+        mts = m * MINUTE_MS
+        for k in range(30):
+            extra_calls.append(
+                {
+                    "traceid": f"mc_{m}_{k}",
+                    "rpcid": "0.2",
+                    "timestamp_ms": mts + k * 10,
+                    "rpctype": "mc",
+                    "um": "gateway",
+                    "dm": "auth",
+                    "raw_rt_ms": 2.0,
+                    "callee_rt_ms": 2.0,
+                    "exclude_from_duration_summary": False,
+                }
+            )
+    for mts in test_mins:
+        for k in range(250):
+            extra_calls.append(
+                {
+                    "traceid": f"test_spike_{mts}_{k}",
+                    "rpcid": "0.3",
+                    "timestamp_ms": int(mts) + k * 10,
+                    "rpctype": "rpc",
+                    "um": "external",
+                    "dm": "gateway",
+                    "raw_rt_ms": 50.0,
+                    "callee_rt_ms": 50.0,
+                    "exclude_from_duration_summary": False,
+                }
+            )
+    pq.write_table(pa.Table.from_pylist(extra_calls), calls_path)
+
+    res = evaluate_super_service_p95_and_alerts(
+        gold_dir=gold,
+        features_dir=features,
+        experiments_cfg=cfgs["experiments"],
+        n_jobs=1,
+    )
+    assert res["available"] is False
+    assert res["rpctype_filter"] == "rpc"
+    assert res["observation_side_used"] == "callee_rt_ms"
+    assert res["max_observed_calls_per_min"] < 20.0

@@ -44,11 +44,11 @@ flowchart TB
     calls --> ingest
 
     bronze["Bronze — MinIO<br/>Immutable raw inputs<br/>Partitioned Parquet and file lineage"]
-    silver["Silver — Iceberg tables on MinIO<br/>Schema and unit normalization; quality flags<br/>Caller/callee separation and deduplication<br/>Trace validation, time alignment, and entity joins"]
-    gold["Gold — Iceberg tables on MinIO<br/>Trace statistics and service edges<br/>Service-minute metrics and next-minute labels"]
+    silver["Silver — Iceberg REST (metrics) & DuckDB Parquet (calls/traces)<br/>Schema and unit normalization; quality flags<br/>Caller/callee separation and deduplication<br/>Trace validation, time alignment, and entity joins"]
+    gold["Gold — Out-of-core DuckDB SQL Parquet<br/>Trace statistics and service edges<br/>Service-minute metrics and next-minute labels"]
     ingest --> bronze
-    bronze -->|"PySpark ETL"| silver
-    silver -->|"PySpark aggregation"| gold
+    bronze -->|"PySpark / DuckDB"| silver
+    silver -->|"DuckDB SQL"| gold
 
     fullgraph["Descriptive graph<br/>Full observation window"]
     traingraph["Predictive graph<br/>Training data only"]
@@ -79,9 +79,9 @@ flowchart TB
     style ext stroke-dasharray: 5 5
 ```
 
-MinIO provides object storage (`9000`/`9001`), Parquet provides the columnar file representation, and Apache Iceberg manages Silver and Gold tables through an **Iceberg REST Catalog** (`8181`) deployed on Docker Linux on the primary execution host. **PySpark 4.1.4** (`iceberg-spark-runtime-4.1_2.13:1.11.0`) performs telemetry Silver ETL and spark RQ3 workloads, while **DuckDB 2.0.1** runs out-of-core SQL aggregation and causal feature engineering, and **NetworKit 11.3** computes all four centrality measures (`Degree`, `PageRank`, `EstimateBetweenness`, `CoreDecomposition`) on Python 3.12. The Spark deployment operates locally; distributed multi-node scalability claims require separate empirical evidence.
+MinIO provides object storage (`9000`/`9001`), Parquet provides the columnar file representation, and Apache Iceberg manages the 8 Silver telemetry tables (`node`, `ms_resource`, `ms_rt_qps`, their quarantine tables, and minute projections) through an **Iceberg REST Catalog** (`8181`, backed by `s3://silver/warehouse`) deployed on Docker Linux on the primary execution host. **PySpark 4.1.4** (`iceberg-spark-runtime-4.1_2.13:1.11.0`) executes Silver telemetry ETL (exporting local ZSTD Parquet snapshots alongside Iceberg tables) and Spark RQ3 workloads, while **DuckDB 2.0.1** executes Silver calls/traces normalization (`T13/T14`), out-of-core Gold SQL aggregation (`T17–T20, T24`), and causal feature engineering (`T25–T26`) directly on ZSTD Parquet snapshots, and **NetworKit 11.3** computes all four centrality measures (`Degree`, `PageRank`, `EstimateBetweenness`, `CoreDecomposition`) on Python 3.12. The Spark deployment operates locally; distributed multi-node scalability claims require separate empirical evidence.
 
-RQ3 evaluates transformations on fixed, documented inputs. DuckDB prioritizes direct `iceberg_scan('s3://...')` (with an explicit Parquet-export fallback whose export cost is recorded separately if catalog compatibility limits are encountered in P1). Any conversion required for engine interoperability will be documented, together with whether its cost is included in the measured workload.
+RQ3 evaluates transformations on fixed, documented ZSTD Parquet snapshots from Bronze/Silver (`artifacts/full12h/`). Native DuckDB `iceberg_scan('s3://...')` via REST catalog `ATTACH` was validated in `T08`; because Gold tables and Silver calls are persisted directly as Parquet snapshots rather than Iceberg tables in `s3://gold`, RQ3 compares DuckDB, Pandas, and PySpark directly over the shared Parquet snapshots so no separate catalog-export step confounds engine timings.
 
 ## Data and Experimental Methodology
 
@@ -257,6 +257,7 @@ python scripts/run_silver.py \
   --output-dir artifacts/full12h/silver \
   --report reports/data_quality/t10_silver_acceptance.json \
   --quality-report-path reports/data_quality/data_quality_v1.md \
+  --threads 4 \
   --shuffle-partitions 64 \
   --memory-limit 6GB \
   --scope-note full_12h_production

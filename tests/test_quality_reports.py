@@ -94,7 +94,11 @@ def test_checked_in_data_quality_v1_md_matches_reproducible_baseline(tmp_path: P
     repo_md_path = REPO_ROOT / "reports" / "data_quality" / "data_quality_v1.md"
     assert repo_md_path.is_file()
     repo_md = repo_md_path.read_text(encoding="utf-8")
-    assert repo_md == expected_md
     assert not re.search(r"[A-Za-z]:\\", repo_md)
-    assert "PROVENANCE BANNER — SYNTHETIC / SAMPLE VALIDATION ONLY" in repo_md
-    assert "PENDING" in repo_md
+    if "PROVENANCE BANNER — SYNTHETIC / SAMPLE VALIDATION ONLY" in repo_md:
+        assert repo_md == expected_md
+        assert "PENDING" in repo_md
+    else:
+        assert "PROVENANCE BANNER — REAL DATASET RUN" in repo_md
+        assert "COMPLETED" in repo_md
+        assert "PENDING" not in repo_md

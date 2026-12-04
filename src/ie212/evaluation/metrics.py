@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import csv
+import inspect
 import json
 import math
 from pathlib import Path
+import shutil
+import tempfile
 from typing import Any, Mapping, Sequence
 
 import duckdb
@@ -232,6 +235,20 @@ def _tex_escape(text: Any) -> str:
     )
 
 
+def _prepare_p95_frame(
+    frame: pd.DataFrame,
+    feat_cols: Sequence[str],
+) -> tuple[pd.DataFrame, list[str]]:
+    X = frame[list(feat_cols)].copy()
+    cat_cols: list[str] = []
+    for col in feat_cols:
+        X[col] = pd.to_numeric(X[col], errors="coerce")
+        if col == "service_id_code":
+            X[col] = X[col].fillna(-1).astype(int)
+            cat_cols.append(col)
+    return X, cat_cols
+
+
 def evaluate_super_service_p95_and_alerts(
     *,
     gold_dir: Path | None,
@@ -270,72 +287,129 @@ def evaluate_super_service_p95_and_alerts(
         return {"available": False, "reason": "Missing canonical_calls or features_table artifacts."}
 
     min_calls_per_min = int(p95_cfg.get("min_calls_per_service_minute", 20))
+    min_coverage_ratio = float(p95_cfg.get("min_coverage_ratio", 0.50))
     alert_quantile = float(alert_cfg.get("alert_quantile", 0.90))
     seed = int(experiments_cfg.get("run", {}).get("seed", 1217))
 
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".duckdb_p95_", dir=str(features_dir)))
     con = duckdb.connect(":memory:")
+    chosen_rt_col: str | None = None
     try:
+        con.execute("SET memory_limit = '2GB'")
+        con.execute("SET threads = 2")
+        con.execute(f"SET temp_directory = '{tmp_dir.resolve().as_posix().replace(chr(39), chr(39)*2)}'")
         arr_lit = "[" + ", ".join("'" + p.replace("'", "''") + "'" for p in call_files) + "]"
         con.execute(f"CREATE TEMP VIEW v_calls AS SELECT * FROM read_parquet({arr_lit}, union_by_name=true)")
         ccols = {r[0] for r in con.execute("DESCRIBE v_calls").fetchall()}
         ts_col = "timestamp_ms" if "timestamp_ms" in ccols else "timestamp"
-        rt_parts = [
-            f"TRY_CAST({c} AS DOUBLE)"
-            for c in ("callee_rt_ms", "caller_rt_ms", "raw_rt_ms", "rt")
-            if c in ccols
-        ]
-        rt_expr = f"COALESCE({', '.join(rt_parts)})" if rt_parts else "CAST(NULL AS DOUBLE)"
+        rpc_filter = "AND LOWER(TRIM(CAST(rpctype AS VARCHAR))) = 'rpc'" if "rpctype" in ccols else ""
         excl_filter = (
             "AND NOT COALESCE(CAST(exclude_from_duration_summary AS BOOLEAN), FALSE)"
             if "exclude_from_duration_summary" in ccols
             else ""
         )
-        p95_df = con.execute(
-            f"""
-            SELECT
-                TRIM(CAST(dm AS VARCHAR)) AS service_id,
-                (TRY_CAST({ts_col} AS BIGINT) // 60000) * 60000 AS minute_ts,
-                COUNT(*) AS call_count,
-                QUANTILE_CONT(({rt_expr}), 0.95) AS p95_rt_ms
-            FROM v_calls
-            WHERE dm IS NOT NULL
-              AND TRIM(CAST(dm AS VARCHAR)) NOT IN ('', '(?)', 'NAN', 'NULL', 'null', 'None')
-              AND TRY_CAST({ts_col} AS BIGINT) IS NOT NULL
-              AND ({rt_expr}) IS NOT NULL
-              AND ({rt_expr}) >= 0.0
-              {excl_filter}
-            GROUP BY 1, 2
-            """
-        ).fetchdf()
+        base_where = f"""
+            dm IS NOT NULL
+            AND TRIM(CAST(dm AS VARCHAR)) NOT IN ('', '(?)', 'NAN', 'NULL', 'null', 'None')
+            AND TRY_CAST({ts_col} AS BIGINT) IS NOT NULL
+            {rpc_filter}
+            {excl_filter}
+        """
+        for cand_col in ("callee_rt_ms", "caller_rt_ms", "raw_rt_ms", "rt"):
+            if cand_col in ccols:
+                cnt = int(
+                    con.execute(
+                        f"""
+                        SELECT COUNT(*)
+                        FROM v_calls
+                        WHERE {base_where}
+                          AND TRY_CAST({cand_col} AS DOUBLE) IS NOT NULL
+                          AND isfinite(TRY_CAST({cand_col} AS DOUBLE))
+                          AND TRY_CAST({cand_col} AS DOUBLE) >= 0.0
+                        """
+                    ).fetchone()[0]
+                )
+                if cnt > 0:
+                    chosen_rt_col = cand_col
+                    break
+
+        if chosen_rt_col is None:
+            p95_df = pd.DataFrame(columns=["service_id", "minute_ts", "call_count", "p95_rt_ms"])
+        else:
+            rt_expr = f"TRY_CAST({chosen_rt_col} AS DOUBLE)"
+            p95_df = con.execute(
+                f"""
+                SELECT
+                    TRIM(CAST(dm AS VARCHAR)) AS service_id,
+                    (TRY_CAST({ts_col} AS BIGINT) // 60000) * 60000 AS minute_ts,
+                    COUNT(*) AS call_count,
+                    QUANTILE_CONT(({rt_expr}), 0.95) AS p95_rt_ms
+                FROM v_calls
+                WHERE {base_where}
+                  AND ({rt_expr}) IS NOT NULL
+                  AND isfinite({rt_expr})
+                  AND ({rt_expr}) >= 0.0
+                GROUP BY 1, 2
+                """
+            ).fetchdf()
     finally:
         con.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     if len(p95_df) == 0:
-        return {"available": False, "reason": "No valid non-negative callee call RTs in canonical_calls."}
-
-    svc_rate = (
-        p95_df.groupby("service_id")["call_count"]
-        .agg(["mean", "sum", "count"])
-        .reset_index()
-    )
-    super_svcs = sorted(
-        svc_rate.loc[svc_rate["mean"] >= min_calls_per_min, "service_id"].astype(str).tolist()
-    )
-    # Diagnostic binomial 95% quantile sampling uncertainty: +/- 1.96 * sqrt(0.95 * 0.05 / N)
-    mean_n = float(svc_rate.loc[svc_rate["service_id"].isin(super_svcs), "mean"].mean()) if super_svcs else float(svc_rate["mean"].mean())
-    quantile_prob_ci_hw = float(1.96 * math.sqrt(0.95 * 0.05 / max(mean_n, 1.0)))
-
-    if not super_svcs:
         return {
             "available": False,
-            "reason": f"No service meets min_calls_per_service_minute >= {min_calls_per_min} (max observed mean={float(svc_rate['mean'].max()):.2f}).",
-            "max_observed_calls_per_min": float(svc_rate["mean"].max()),
-            "binomial_p95_prob_ci_halfwidth": quantile_prob_ci_hw,
+            "reason": "No valid non-negative RPC call RTs in canonical_calls.",
+            "rpctype_filter": "rpc",
+            "observation_side_used": chosen_rt_col,
         }
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     feat_cols = [str(c) for c in manifest["feature_sets"]["C"]]
     feat_df = pd.read_parquet(feat_path)
+
+    # Strictly select super_services on post-warmup Train target minutes (zero Test/Val leakage)
+    train_mask = (feat_df["split"] == "train") & (~feat_df["is_train_warmup"].fillna(False).astype(bool))
+    train_minutes = sorted(feat_df.loc[train_mask, "target_minute"].dropna().astype(int).unique().tolist())
+    n_train_minutes = max(len(train_minutes), 1)
+    p95_train = p95_df.loc[p95_df["minute_ts"].isin(train_minutes)]
+
+    super_svcs: list[str] = []
+    svc_train_stats: list[tuple[str, float, float]] = []
+    for svc_id, g in p95_train.groupby("service_id"):
+        mean_calls_train = float(g["call_count"].sum()) / float(n_train_minutes)
+        cov_ratio_train = float((g["call_count"] >= min_calls_per_min).sum()) / float(n_train_minutes)
+        svc_train_stats.append((str(svc_id), mean_calls_train, cov_ratio_train))
+        if mean_calls_train >= min_calls_per_min and cov_ratio_train >= min_coverage_ratio:
+            super_svcs.append(str(svc_id))
+    super_svcs = sorted(super_svcs)
+
+    if super_svcs:
+        mean_n = float(np.mean([m for s, m, _ in svc_train_stats if s in super_svcs]))
+    elif svc_train_stats:
+        mean_n = float(np.mean([m for _, m, _ in svc_train_stats]))
+    else:
+        mean_n = 0.0
+    # Diagnostic binomial 95% quantile sampling uncertainty: +/- 1.96 * sqrt(0.95 * 0.05 / N)
+    quantile_prob_ci_hw = float(1.96 * math.sqrt(0.95 * 0.05 / max(mean_n, 1.0)))
+
+    if not super_svcs:
+        max_obs_mean = max((m for _, m, _ in svc_train_stats), default=0.0)
+        max_cov = max((c for _, _, c in svc_train_stats), default=0.0)
+        return {
+            "available": False,
+            "reason": (
+                f"No service meets Train min_calls_per_service_minute >= {min_calls_per_min} "
+                f"and min_coverage_ratio >= {min_coverage_ratio:.2f} "
+                f"(max Train mean={max_obs_mean:.2f}, max Train coverage={max_cov:.2f})."
+            ),
+            "max_observed_calls_per_min": max_obs_mean,
+            "max_train_coverage_ratio": max_cov,
+            "rpctype_filter": "rpc",
+            "observation_side_used": chosen_rt_col,
+            "binomial_p95_prob_ci_halfwidth": quantile_prob_ci_hw,
+        }
+
     feat_df = feat_df.loc[
         feat_df["service_id"].isin(super_svcs)
         & feat_df["split"].isin(["train", "validation", "test"])
@@ -358,11 +432,13 @@ def evaluate_super_service_p95_and_alerts(
             "available": False,
             "reason": f"Insufficient super-service aligned rows (train={len(tr)}, test={len(te)}).",
             "super_service_count": len(super_svcs),
+            "rpctype_filter": "rpc",
+            "observation_side_used": chosen_rt_col,
             "binomial_p95_prob_ci_halfwidth": quantile_prob_ci_hw,
         }
 
-    X_tr = tr[feat_cols].apply(pd.to_numeric, errors="coerce")
-    X_te = te[feat_cols].apply(pd.to_numeric, errors="coerce")
+    X_tr, cat_cols = _prepare_p95_frame(tr, feat_cols)
+    X_te, _ = _prepare_p95_frame(te, feat_cols)
     y_tr = tr["y_p95_rt_ms"].to_numpy(dtype=float)
     y_te = te["y_p95_rt_ms"].to_numpy(dtype=float)
 
@@ -377,17 +453,19 @@ def evaluate_super_service_p95_and_alerts(
         n_jobs=n_jobs,
         verbose=-1,
     )
+    fit_kwargs: dict[str, Any] = {}
+    if cat_cols:
+        fit_kwargs["categorical_feature"] = cat_cols
     if len(va) > 0:
-        X_va = va[feat_cols].apply(pd.to_numeric, errors="coerce")
+        X_va, _ = _prepare_p95_frame(va, feat_cols)
         y_va = va["y_p95_rt_ms"].to_numpy(dtype=float)
-        reg.fit(
-            X_tr,
-            np.log1p(np.maximum(y_tr, 0.0)),
-            eval_set=[(X_va, np.log1p(np.maximum(y_va, 0.0)))],
-            callbacks=[lgb.early_stopping(20, verbose=False)],
-        )
-    else:
-        reg.fit(X_tr, np.log1p(np.maximum(y_tr, 0.0)))
+        fit_kwargs["callbacks"] = [lgb.early_stopping(20, verbose=False)]
+        if "eval_X" in inspect.signature(reg.fit).parameters:
+            fit_kwargs["eval_X"] = X_va
+            fit_kwargs["eval_y"] = np.log1p(np.maximum(y_va, 0.0))
+        else:
+            fit_kwargs["eval_set"] = [(X_va, np.log1p(np.maximum(y_va, 0.0)))]
+    reg.fit(X_tr, np.log1p(np.maximum(y_tr, 0.0)), **fit_kwargs)
     pred_p95 = np.maximum(np.expm1(np.clip(reg.predict(X_te), -20.0, 20.0)), 0.0)
     p95_scores = _compute_regression_metrics(y_te, pred_p95)
 
@@ -412,6 +490,8 @@ def evaluate_super_service_p95_and_alerts(
         "available": True,
         "cohort_mode": str(p95_cfg.get("cohort_mode", "super_services")),
         "terminology": str(alert_cfg.get("terminology", "hypothetical_slo_threshold")),
+        "rpctype_filter": "rpc",
+        "observation_side_used": chosen_rt_col,
         "super_service_count": len(super_svcs),
         "mean_calls_per_service_minute": mean_n,
         "binomial_p95_prob_ci_halfwidth": quantile_prob_ci_hw,

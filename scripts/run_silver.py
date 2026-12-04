@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import json
 from pathlib import Path
 import sys
 from typing import Any
 
+import duckdb
 import yaml
 
 from ie212.config import (
@@ -20,6 +21,7 @@ from ie212.config import (
 from ie212.quality.reports import (
     build_data_quality_v1_report,
     build_synthetic_baseline_data_quality_v1_report,
+    compute_join_coverage,
     write_data_quality_v1_report,
 )
 from ie212.silver.calls import (
@@ -218,11 +220,115 @@ def _build_call_config(stage_cfg: Mapping[str, Any]) -> CallProcessingConfig:
     )
 
 
+def _resolve_parquet_files(candidates: Sequence[Path]) -> list[str]:
+    for cand in candidates:
+        files: list[Path] = []
+        if cand.is_file() and cand.suffix.lower() == ".parquet":
+            files = [cand]
+        elif cand.is_dir():
+            files = sorted(f for f in cand.rglob("*.parquet") if f.is_file())
+        if files:
+            return [f.resolve().as_posix() for f in files]
+    return []
+
+
+def _collect_silver_metric_context(
+    output_dir: Path,
+    bronze_root: Path | None,
+    metrics_summary: Mapping[str, Any] | None,
+    service_call_set: Iterable[str],
+    memory_limit: str = "2GB",
+) -> tuple[set[str], dict[str, dict[str, Any]]]:
+    candidates: list[Path] = [
+        output_dir / "ms_rt_qps",
+        output_dir / "ms_resource_minute",
+        output_dir / "ms_resource",
+    ]
+    if bronze_root is not None and bronze_root.exists():
+        candidates.extend(
+            [
+                bronze_root / "dataset=oss_msrtqps",
+                bronze_root / "dataset=oss_msresource",
+            ]
+        )
+
+    metric_services: set[str] = set()
+    parquet_files = _resolve_parquet_files(candidates)
+    if parquet_files:
+        lit = "[" + ", ".join("'" + p.replace("'", "''") + "'" for p in parquet_files) + "]"
+        con = duckdb.connect(":memory:")
+        try:
+            safe_limit = str(memory_limit or "2GB").replace("'", "")
+            con.execute(f"SET memory_limit = '{safe_limit}'")
+            con.execute("SET threads = 2")
+            rows = con.execute(
+                f"""
+                SELECT DISTINCT TRIM(CAST(msname AS VARCHAR))
+                FROM read_parquet({lit}, union_by_name=true)
+                WHERE msname IS NOT NULL
+                  AND TRIM(CAST(msname AS VARCHAR)) NOT IN ('', '(?)', 'NAN', 'NULL', 'null', 'None')
+                """
+            ).fetchall()
+            metric_services = {str(r[0]) for r in rows if r and r[0] is not None}
+        finally:
+            con.close()
+
+    call_svcs = {
+        str(s).strip()
+        for s in service_call_set
+        if s is not None and str(s).strip() != ""
+    }
+    join_coverages: dict[str, dict[str, Any]] = {}
+    if call_svcs and metric_services:
+        join_coverages["call_vs_metric_services"] = compute_join_coverage(
+            left_keys=call_svcs,
+            right_keys=metric_services,
+            joined_row_count=len(call_svcs & metric_services),
+            left_row_count=len(call_svcs),
+        )
+
+    if metrics_summary is not None:
+        jv = metrics_summary.get("join_validation")
+        if isinstance(jv, Mapping):
+            m_keys = int(jv.get("metric_container_minutes", 0) or 0)
+            r_keys = int(jv.get("resource_minutes", 0) or 0)
+            mr_matched = int(jv.get("resource_matched_keys", 0) or 0)
+            mr_joined = int(jv.get("metric_resource_left_join_rows", m_keys) or 0)
+            join_coverages["metric_to_resource_container_minute"] = {
+                "left_unique_keys": m_keys,
+                "right_unique_keys": r_keys,
+                "matched_unique_keys": mr_matched,
+                "left_key_coverage": (mr_matched / m_keys) if m_keys > 0 else 0.0,
+                "right_key_coverage": (mr_matched / r_keys) if r_keys > 0 else 0.0,
+                "left_row_count": m_keys,
+                "joined_row_count": mr_joined,
+                "row_multiplication_factor": (mr_joined / m_keys) if m_keys > 0 else 0.0,
+            }
+
+            host_matched = int(jv.get("host_matched_rows", 0) or 0)
+            rn_joined = int(jv.get("resource_host_left_join_rows", r_keys) or 0)
+            join_coverages["resource_to_node_minute"] = {
+                "left_unique_keys": r_keys,
+                "right_unique_keys": host_matched,
+                "matched_unique_keys": host_matched,
+                "left_key_coverage": (host_matched / r_keys) if r_keys > 0 else 0.0,
+                "right_key_coverage": 1.0 if host_matched > 0 else 0.0,
+                "left_row_count": r_keys,
+                "joined_row_count": rn_joined,
+                "row_multiplication_factor": (rn_joined / r_keys) if r_keys > 0 else 0.0,
+            }
+
+    return metric_services, join_coverages
+
+
 def _run_calls_mode(
     args: argparse.Namespace,
     stage_cfg: Mapping[str, Any],
     flat_inputs: list[str],
     output_dir: Path,
+    *,
+    metrics_summary: Mapping[str, Any] | None = None,
+    bronze_root: Path | None = None,
 ) -> dict[str, Any]:
     call_cfg = _build_call_config(stage_cfg)
     summary = validate_traces_parquet_partitions(
@@ -234,10 +340,19 @@ def _run_calls_mode(
         dry_run=args.dry_run,
     )
     if args.quality_report_path and not args.dry_run:
+        metric_services, join_coverages = _collect_silver_metric_context(
+            output_dir=output_dir,
+            bronze_root=bronze_root,
+            metrics_summary=metrics_summary,
+            service_call_set=summary["service_call_set"],
+            memory_limit=args.memory_limit,
+        )
         dq_report = build_data_quality_v1_report(
             call_stats=summary["call_stats"],
             trace_stats=summary["trace_stats"],
             service_call_set=summary["service_call_set"],
+            service_metric_set=sorted(metric_services),
+            join_coverages=join_coverages,
             scope_note=args.scope_note,
             provenance={
                 "stage": STAGE,
@@ -391,9 +506,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
+    explicit_metrics_bronze_root = (
+        effective_bronze_root if (args.bronze_dir or has_explicit_bronze_root) else None
+    )
     try:
         if mode == "calls":
-            calls_summary = _run_calls_mode(args, stage_cfg, flat_inputs, calls_output_dir)
+            calls_summary = _run_calls_mode(
+                args,
+                stage_cfg,
+                flat_inputs,
+                calls_output_dir,
+                bronze_root=explicit_metrics_bronze_root,
+            )
             print(json.dumps({"stage": STAGE, "mode": "calls", **calls_summary}, indent=2))
             return 0
         if mode == "metrics":
@@ -406,7 +530,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         metrics_summary = _run_metrics_mode(
             args, stage_cfg, metrics_output_dir, bronze_root=effective_bronze_root
         )
-        calls_summary = _run_calls_mode(args, stage_cfg, flat_inputs, calls_output_dir)
+        calls_summary = _run_calls_mode(
+            args,
+            stage_cfg,
+            flat_inputs,
+            calls_output_dir,
+            metrics_summary=metrics_summary,
+            bronze_root=effective_bronze_root,
+        )
         print(
             json.dumps(
                 {

@@ -223,14 +223,27 @@ def _run_isolated_worker_cell(
         env=env,
     )
     peak_rss_mb = sample_process_tree_rss_mb(proc.pid)
+    rss_cap_mb = (
+        float(memory_limit_gb) * 1024.0 * 1.15
+        if engine == "pandas" and int(memory_limit_gb) >= 1
+        else None
+    )
+    oom_killed = False
     stop_evt = threading.Event()
 
     def _poll_rss() -> None:
-        nonlocal peak_rss_mb
+        nonlocal peak_rss_mb, oom_killed
         while not stop_evt.is_set() and proc.poll() is None:
             rss = sample_process_tree_rss_mb(proc.pid)
             if rss > peak_rss_mb:
                 peak_rss_mb = rss
+            if rss_cap_mb is not None and rss > rss_cap_mb:
+                oom_killed = True
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                break
             stop_evt.wait(0.025)
 
     poller = threading.Thread(target=_poll_rss, daemon=True)
@@ -257,8 +270,16 @@ def _run_isolated_worker_cell(
         "peak_rss_mb": float(peak_rss_mb),
     }
 
+    if oom_killed:
+        return {
+            **base,
+            "status": "oom",
+            "spill_mb": "NA",
+            "reason": f"Exceeded Pandas RSS budget ({peak_rss_mb:.1f} MB > {rss_cap_mb:.1f} MB)",
+        }
+
     if timed_out:
-        return {**base, "status": "timeout", "reason": f"Exceeded {timeout_seconds}s"}
+        return {**base, "status": "timeout", "spill_mb": "NA", "reason": f"Exceeded {timeout_seconds}s"}
 
     parsed: dict[str, Any] | None = None
     for line in (stdout or "").splitlines():
@@ -272,11 +293,12 @@ def _run_isolated_worker_cell(
         return {
             **base,
             "status": "oom_or_failed",
+            "spill_mb": "NA",
             "returncode": proc.returncode,
             "reason": (stderr or stdout or "worker produced no structured result")[-300:],
         }
 
-    return {**base, **parsed, "peak_rss_mb": float(peak_rss_mb)}
+    return {**base, "spill_mb": "NA", **parsed, "peak_rss_mb": float(peak_rss_mb)}
 
 
 def _save_fig(fig: Figure, path: Path) -> str:
@@ -289,6 +311,119 @@ def _save_fig(fig: Figure, path: Path) -> str:
 
 def _tex_escape(text: Any) -> str:
     return str(text).replace("_", r"\_").replace("%", r"\%")
+
+
+def _render_rq3_figures(
+    *,
+    size_results: Sequence[Mapping[str, Any]],
+    core_results: Sequence[Mapping[str, Any]],
+    workloads: Sequence[str],
+    cs_workloads: Sequence[str],
+    fig_root: Path,
+    scope_note: str,
+) -> tuple[str, str, str]:
+    """Render per-workload RQ3 latency, peak RSS (including OOM/timeout markers), and core-scaling plots."""
+    colors = {"duckdb": "#1B365D", "pandas": "#C85A17", "spark": "#2E7D32"}
+    fail_statuses = {"oom", "oom_or_failed", "timeout"}
+
+    wl_order = [w for w in workloads if any(r["workload"] == w for r in size_results)] or list(workloads)
+    n_wl = max(1, len(wl_order))
+
+    # 1. Latency by fraction (one subplot per workload to prevent cross-workload survivorship bias)
+    fig_lat = Figure(figsize=(max(6.5, 4.4 * n_wl), 4.2))
+    for idx, wl in enumerate(wl_order):
+        ax = fig_lat.add_subplot(1, n_wl, idx + 1)
+        wl_ok = [r for r in size_results if r["workload"] == wl and r["status"] == "ok"]
+        wl_fail = [r for r in size_results if r["workload"] == wl and r["status"] in fail_statuses]
+        if wl_ok:
+            for eng in sorted({r["engine"] for r in wl_ok}):
+                pts = sorted(
+                    ((float(r["fraction"]), float(r["t_exec_median_sec"])) for r in wl_ok if r["engine"] == eng),
+                    key=lambda kv: kv[0],
+                )
+                ax.plot([p[0] for p in pts], [p[1] for p in pts], marker="o", linewidth=2.0, color=colors.get(eng, "#333333"), label=eng)
+            ax.legend(loc="best", fontsize=8)
+        else:
+            ax.text(0.5, 0.5, "No completed runs", ha="center", va="center", transform=ax.transAxes, fontsize=9)
+        if wl_fail:
+            fail_summary = "; ".join(f"{r['engine']}@{float(r['fraction']):.2g}:{r['status']}" for r in wl_fail[:4])
+            ax.text(0.03, 0.96, f"Incomplete: {fail_summary}", transform=ax.transAxes, va="top", fontsize=7.5, color="#B71C1C")
+        ax.set_title(wl, fontsize=9)
+        ax.set_xlabel("Dataset Fraction")
+        if idx == 0:
+            ax.set_ylabel("Median Execution Latency (s)")
+        ax.grid(True, linestyle="--", alpha=0.4)
+    fig_lat.suptitle(f"RQ3 Warm Execution Time by Workload & Fraction ({scope_note})", fontsize=10.5)
+    p_lat = _save_fig(fig_lat, fig_root / "rq3_latency_by_fraction.png")
+
+    # 2. Peak RSS by fraction (one subplot per workload; plot failed/OOM RSS with 'x' markers)
+    fig_rss = Figure(figsize=(max(6.5, 4.4 * n_wl), 4.2))
+    for idx, wl in enumerate(wl_order):
+        ax = fig_rss.add_subplot(1, n_wl, idx + 1)
+        wl_ok = [r for r in size_results if r["workload"] == wl and r["status"] == "ok"]
+        wl_fail = [r for r in size_results if r["workload"] == wl and r["status"] in fail_statuses]
+        plotted = False
+        for eng in sorted({r["engine"] for r in (*wl_ok, *wl_fail)}):
+            pts = sorted(
+                ((float(r["fraction"]), float(r["peak_rss_mb"])) for r in wl_ok if r["engine"] == eng),
+                key=lambda kv: kv[0],
+            )
+            if pts:
+                ax.plot([p[0] for p in pts], [p[1] for p in pts], marker="s", linewidth=2.0, color=colors.get(eng, "#333333"), label=eng)
+                plotted = True
+            fpts = sorted(
+                ((float(r["fraction"]), float(r["peak_rss_mb"]), str(r["status"])) for r in wl_fail if r["engine"] == eng),
+                key=lambda kv: kv[0],
+            )
+            if fpts:
+                seen_labels: set[str] = set()
+                for fx, fy, fst in fpts:
+                    lbl = f"{eng} ({fst})"
+                    ax.plot([fx], [fy], marker="x", markersize=8, markeredgewidth=2.0, linestyle="None", color=colors.get(eng, "#B71C1C"), label=lbl if lbl not in seen_labels else None)
+                    seen_labels.add(lbl)
+                plotted = True
+        if plotted:
+            ax.legend(loc="best", fontsize=8)
+        else:
+            ax.text(0.5, 0.5, "No RSS measurements", ha="center", va="center", transform=ax.transAxes, fontsize=9)
+        ax.set_title(wl, fontsize=9)
+        ax.set_xlabel("Dataset Fraction")
+        if idx == 0:
+            ax.set_ylabel("Peak Tree RSS (MB)")
+        ax.grid(True, linestyle="--", alpha=0.4)
+    fig_rss.suptitle(f"RQ3 Subprocess Peak RSS by Workload & Fraction ({scope_note})", fontsize=10.5)
+    p_rss = _save_fig(fig_rss, fig_root / "rq3_peak_rss_by_fraction.png")
+
+    # 3. Core scaling speedup (one subplot per core-scaling workload)
+    cs_order = [w for w in cs_workloads if any(r["workload"] == w for r in core_results)] or list(cs_workloads)
+    n_cs = max(1, len(cs_order))
+    fig_cs = Figure(figsize=(max(6.5, 4.4 * n_cs), 4.2))
+    for idx, wl in enumerate(cs_order):
+        ax = fig_cs.add_subplot(1, n_cs, idx + 1)
+        ok_core = [
+            r
+            for r in core_results
+            if r["workload"] == wl and r["status"] == "ok" and r.get("speedup_vs_min_cores") is not None
+        ]
+        if ok_core:
+            for eng in sorted({r["engine"] for r in ok_core}):
+                pts = sorted(
+                    ((int(r["cores"]), float(r["speedup_vs_min_cores"])) for r in ok_core if r["engine"] == eng),
+                    key=lambda kv: kv[0],
+                )
+                ax.plot([p[0] for p in pts], [p[1] for p in pts], marker="^", linewidth=2.0, color=colors.get(eng, "#333333"), label=eng)
+            ax.legend(loc="best", fontsize=8)
+        else:
+            ax.text(0.5, 0.5, "No scaling measurements", ha="center", va="center", transform=ax.transAxes, fontsize=9)
+        ax.set_title(wl, fontsize=9)
+        ax.set_xlabel("Allocated Worker Cores")
+        if idx == 0:
+            ax.set_ylabel("Speedup Ratio")
+        ax.grid(True, linestyle="--", alpha=0.4)
+    fig_cs.suptitle(f"RQ3 Core-Scaling Speedup vs Baseline Core ({scope_note})", fontsize=10.5)
+    p_cs = _save_fig(fig_cs, fig_root / "rq3_core_scaling_speedup.png")
+
+    return p_lat, p_rss, p_cs
 
 
 def run_benchmark_suite(
@@ -533,6 +668,7 @@ def run_benchmark_suite(
                     "duration_sec",
                     "t_init_sec",
                     "peak_rss_mb",
+                    "spill_mb",
                     "row_count",
                     "checksum",
                     "scope_note",
@@ -553,6 +689,7 @@ def run_benchmark_suite(
                             f"{float(d):.6f}" if d is not None else "",
                             f"{float(r['t_init_sec']):.6f}" if "t_init_sec" in r else "",
                             f"{float(r['peak_rss_mb']):.2f}",
+                            r.get("spill_mb", "NA"),
                             r.get("row_count", ""),
                             r.get("checksum", ""),
                             scope_note,
@@ -574,6 +711,7 @@ def run_benchmark_suite(
                     "t_exec_median_sec",
                     "t_exec_iqr_sec",
                     "peak_rss_mb",
+                    "spill_mb",
                     "row_count",
                     "speedup",
                     "scope_note",
@@ -592,6 +730,7 @@ def run_benchmark_suite(
                         f"{float(r['t_exec_median_sec']):.4f}" if "t_exec_median_sec" in r else "",
                         f"{float(r['t_exec_iqr_sec']):.4f}" if "t_exec_iqr_sec" in r else "",
                         f"{float(r['peak_rss_mb']):.2f}",
+                        r.get("spill_mb", "NA"),
                         r.get("row_count", ""),
                         f"{float(r['speedup_vs_min_cores']):.3f}" if r.get("speedup_vs_min_cores") is not None else "",
                         scope_note,
@@ -601,18 +740,19 @@ def run_benchmark_suite(
         sum_tex = tab_root / "rq3_benchmark_summary.tex"
         tex_lines = [
             f"% RQ3 engine comparison summary ({scope_note})",
-            r"\begin{tabular}{llrrrrrl}",
+            r"\begin{tabular}{llrrrrrll}",
             r"\hline",
-            r"Engine & Workload & Fraction & Cores & $t_{\text{init}}$ (s) & $t_{\text{exec}}$ (s) & Peak RSS (MB) & Status \\",
+            r"Engine & Workload & Fraction & Cores & $t_{\text{init}}$ (s) & $t_{\text{exec}}$ (s) & Peak RSS (MB) & Spill & Status \\",
             r"\hline",
         ]
         for r in size_results:
             ti = f"{float(r['t_init_sec']):.3f}" if "t_init_sec" in r else "--"
             te = f"{float(r['t_exec_median_sec']):.3f}" if "t_exec_median_sec" in r else "--"
+            spill = _tex_escape(r.get("spill_mb", "NA"))
             tex_lines.append(
                 f"{_tex_escape(r['engine'])} & {_tex_escape(r['workload'])} & "
                 f"{float(r['fraction']):.2f} & {int(r['cores'])} & {ti} & {te} & "
-                f"{float(r['peak_rss_mb']):.1f} & {_tex_escape(r['status'])} \\\\"
+                f"{float(r['peak_rss_mb']):.1f} & {spill} & {_tex_escape(r['status'])} \\\\"
             )
         tex_lines.extend([r"\hline", r"\end{tabular}", ""])
         sum_tex.write_text("\n".join(tex_lines), encoding="utf-8", newline="\n")
@@ -620,70 +760,14 @@ def run_benchmark_suite(
         equiv_path = out_root / "rq3_equivalence_check.json"
         equiv_path.write_text(json.dumps(equivalence_checks, indent=2), encoding="utf-8")
 
-        # Figures
-        ok_size = [r for r in size_results if r["status"] == "ok"]
-        colors = {"duckdb": "#1B365D", "pandas": "#C85A17", "spark": "#2E7D32"}
-
-        fig_lat = Figure(figsize=(7.0, 4.3))
-        ax_lat = fig_lat.add_subplot(111)
-        if ok_size:
-            for eng in sorted({r["engine"] for r in ok_size}):
-                pts: dict[float, list[float]] = {}
-                for r in ok_size:
-                    if r["engine"] == eng:
-                        pts.setdefault(float(r["fraction"]), []).append(float(r["t_exec_median_sec"]))
-                xs = sorted(pts.keys())
-                ys = [float(np.mean(pts[x])) for x in xs]
-                ax_lat.plot(xs, ys, marker="o", linewidth=2.0, color=colors.get(eng, "#333333"), label=eng)
-            ax_lat.legend(loc="best", fontsize=8)
-        else:
-            ax_lat.text(0.5, 0.5, "No completed benchmark runs", ha="center", va="center")
-        ax_lat.set_title(f"RQ3 Mean Warm Execution Time by Data Fraction ({scope_note})", fontsize=10)
-        ax_lat.set_xlabel("Dataset Fraction")
-        ax_lat.set_ylabel("Median Execution Latency (s)")
-        ax_lat.grid(True, linestyle="--", alpha=0.4)
-        p_lat = _save_fig(fig_lat, fig_root / "rq3_latency_by_fraction.png")
-
-        fig_rss = Figure(figsize=(7.0, 4.3))
-        ax_rss = fig_rss.add_subplot(111)
-        if ok_size:
-            for eng in sorted({r["engine"] for r in ok_size}):
-                pts_r: dict[float, list[float]] = {}
-                for r in ok_size:
-                    if r["engine"] == eng:
-                        pts_r.setdefault(float(r["fraction"]), []).append(float(r["peak_rss_mb"]))
-                xs = sorted(pts_r.keys())
-                ys = [float(np.max(pts_r[x])) for x in xs]
-                ax_rss.plot(xs, ys, marker="s", linewidth=2.0, color=colors.get(eng, "#333333"), label=eng)
-            ax_rss.legend(loc="best", fontsize=8)
-        else:
-            ax_rss.text(0.5, 0.5, "No completed RSS measurements", ha="center", va="center")
-        ax_rss.set_title(f"RQ3 Subprocess Peak RSS Memory by Data Fraction ({scope_note})", fontsize=10)
-        ax_rss.set_xlabel("Dataset Fraction")
-        ax_rss.set_ylabel("Peak Tree RSS (MB)")
-        ax_rss.grid(True, linestyle="--", alpha=0.4)
-        p_rss = _save_fig(fig_rss, fig_root / "rq3_peak_rss_by_fraction.png")
-
-        ok_core = [r for r in core_results if r["status"] == "ok" and r.get("speedup_vs_min_cores") is not None]
-        fig_cs = Figure(figsize=(7.0, 4.3))
-        ax_cs = fig_cs.add_subplot(111)
-        if ok_core:
-            for eng in sorted({r["engine"] for r in ok_core}):
-                pts_c: dict[int, list[float]] = {}
-                for r in ok_core:
-                    if r["engine"] == eng:
-                        pts_c.setdefault(int(r["cores"]), []).append(float(r["speedup_vs_min_cores"]))
-                xs = sorted(pts_c.keys())
-                ys = [float(np.mean(pts_c[x])) for x in xs]
-                ax_cs.plot(xs, ys, marker="^", linewidth=2.0, color=colors.get(eng, "#333333"), label=eng)
-            ax_cs.legend(loc="best", fontsize=8)
-        else:
-            ax_cs.text(0.5, 0.5, "No multi-core scaling measurements", ha="center", va="center")
-        ax_cs.set_title(f"RQ3 Core-Scaling Speedup vs Baseline Core ({scope_note})", fontsize=10)
-        ax_cs.set_xlabel("Allocated Worker Cores")
-        ax_cs.set_ylabel("Speedup Ratio")
-        ax_cs.grid(True, linestyle="--", alpha=0.4)
-        p_cs = _save_fig(fig_cs, fig_root / "rq3_core_scaling_speedup.png")
+        p_lat, p_rss, p_cs = _render_rq3_figures(
+            size_results=size_results,
+            core_results=core_results,
+            workloads=workloads,
+            cs_workloads=cs_workloads,
+            fig_root=fig_root,
+            scope_note=scope_note,
+        )
 
         summary = {
             "stage": "benchmark",

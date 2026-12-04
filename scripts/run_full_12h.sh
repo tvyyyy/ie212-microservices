@@ -25,6 +25,7 @@ python scripts/run_silver.py \
   --output-dir artifacts/full12h/silver \
   --report reports/data_quality/t10_silver_acceptance.json \
   --quality-report-path reports/data_quality/data_quality_v1.md \
+  --threads 4 \
   --shuffle-partitions 64 \
   --memory-limit 6GB \
   --scope-note full_12h_production
@@ -55,6 +56,8 @@ python scripts/run_graphs.py \
   --tables-dir reports/tables \
   --memory-limit 6GB \
   --scope-note full_12h_production
+
+python scripts/render_pipeline_diagram.py --output reports/figures/pipeline.png
 
 # 6. RQ2 causal feature ladder (A -> A_id -> B -> B_dynamic -> C)
 python scripts/run_features.py \

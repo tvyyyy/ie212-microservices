@@ -254,3 +254,65 @@ def test_silver_to_gold_cli_end_to_end_synthetic_parquet(
     assert gold_payload["status"] == "completed"
     assert gold_payload["total_trace_count"] == 1
     assert gold_payload["luo_fig8b_comm_breakdown"]["depth_ge_2_total_calls"] == 1
+
+
+def test_silver_cli_quality_report_populates_metric_overlap_from_bronze_dir(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bronze_dir = tmp_path / "bronze"
+    calls_dir = bronze_dir / "dataset=casper_mscallgraph" / "source_file_stem=partition_id_1"
+    qps_dir = bronze_dir / "dataset=oss_msrtqps" / "source_file_stem=MSRTQps_0"
+    calls_dir.mkdir(parents=True)
+    qps_dir.mkdir(parents=True)
+
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "traceid": "t1",
+                    "timestamp": 60_000,
+                    "rpcid": "0",
+                    "um": "gw",
+                    "rpctype": "http",
+                    "dm": "api",
+                    "interface": "/home",
+                    "rt": 12.0,
+                }
+            ]
+        ),
+        calls_dir / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"timestamp": 60_000, "msname": "api", "msinstanceid": "api_1", "metric": "providerRPC_MCR", "value": 10.0},
+                {"timestamp": 60_000, "msname": "billing", "msinstanceid": "bill_1", "metric": "providerRPC_MCR", "value": 5.0},
+            ]
+        ),
+        qps_dir / "part-00000.parquet",
+    )
+
+    silver_dir = tmp_path / "silver"
+    dq_report_path = tmp_path / "dq_overlap.md"
+    silver_mod = _load_script_module("run_silver.py")
+    rc = silver_mod.main(
+        [
+            "--config", str(CONFIGS_DIR / "lakehouse.yaml"),
+            "--config-dir", str(CONFIGS_DIR),
+            "--dotenv", str(NONEXISTENT_DOTENV),
+            "--mode", "calls",
+            "--bronze-dir", str(bronze_dir),
+            "--output-dir", str(silver_dir),
+            "--quality-report-path", str(dq_report_path),
+            "--scope-note", "full_12h_production",
+            "--memory-limit", "512MB",
+            "--compression", "snappy",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+    md = dq_report_path.read_text(encoding="utf-8")
+    assert "| Unique Metric Services | 2 |" in md
+    assert "| Overlapping Services | 1 |" in md
+    assert "`call_vs_metric_services`" in md
+    assert "PROVENANCE BANNER — REAL DATASET RUN" in md

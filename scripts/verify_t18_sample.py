@@ -1,6 +1,8 @@
 """After verify_t13_sample.py, check every directed Gold edge against Silver."""
 
+import argparse
 from collections import Counter
+from collections.abc import Sequence
 import json
 from pathlib import Path
 
@@ -9,8 +11,26 @@ import pyarrow.parquet as pq
 from ie212.gold.sql_pipeline import run_gold_sql_pipeline
 
 
-def main() -> None:
-    root = Path("artifacts/t13_replay")
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Verify directed Gold edge weights against Silver T13 replay.")
+    parser.add_argument(
+        "--work-dir",
+        type=Path,
+        default=Path("artifacts/t13_replay"),
+        help="Replay directory produced by verify_t13_sample.py.",
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        default=Path("reports/data_quality/t18_edge_sample.json"),
+        help="Output JSON report path.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    root = args.work_dir
     silver = root / "silver"
     gold = root / "gold"
     paths = sorted((silver / "calls_canonical").rglob("*.parquet"))
@@ -47,10 +67,12 @@ def main() -> None:
         "self_loop_calls": sum(n for (u, v, _), n in expected.items() if u == v),
         "stateful_callee_calls": sum(n for (_, _, p), n in expected.items() if p in {"db", "mc"}),
     }
-    Path("reports/data_quality/t18_edge_sample.json").write_text(
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    args.report.write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

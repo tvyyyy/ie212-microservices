@@ -4,7 +4,9 @@ Run from the repo root: python scripts/verify_t13_sample.py
 Local replay inputs and Silver outputs live under artifacts/t13_replay.
 """
 
+import argparse
 from collections import Counter
+from collections.abc import Sequence
 import json
 from pathlib import Path
 
@@ -15,9 +17,33 @@ from ie212.silver.calls import VALID_RPCTYPES
 from ie212.silver.traces import validate_traces_parquet_partitions
 
 
-def main() -> None:
-    shard = Path("artifacts/full12h/bronze/dataset=casper_mscallgraph/source_file_stem=partition_id_-10")
-    root = Path("artifacts/t13_replay")
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Verify Silver against 512 complete traces in CASPER partition -10.")
+    parser.add_argument(
+        "--shard",
+        type=Path,
+        default=Path("artifacts/full12h/bronze/dataset=casper_mscallgraph/source_file_stem=partition_id_-10"),
+        help="Path to Bronze CASPER partition -10 Parquet shard.",
+    )
+    parser.add_argument(
+        "--work-dir",
+        type=Path,
+        default=Path("artifacts/t13_replay"),
+        help="Temporary replay directory for T13 sample outputs.",
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        default=Path("reports/data_quality/t13_trace_sample.json"),
+        help="Output JSON report path.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    shard = args.shard
+    root = args.work_dir
     root.mkdir(parents=True, exist_ok=True)
     with duckdb.connect(config={"threads": 1, "memory_limit": "384MB"}) as db:
         sample = db.execute("""
@@ -50,10 +76,12 @@ def main() -> None:
         "verified_source_references": len(observed),
         "call_stats": result["call_stats"],
     }
-    Path("reports/data_quality/t13_trace_sample.json").write_text(
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    args.report.write_text(
         json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

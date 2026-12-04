@@ -1,6 +1,8 @@
 """Compare production Gold SQL labels to the Python reference on audited T10 telemetry."""
 
+import argparse
 from collections import Counter
+from collections.abc import Sequence
 import json
 from math import isclose
 from pathlib import Path
@@ -13,9 +15,34 @@ from ie212.gold.labels import compute_service_minute_labels
 from ie212.gold.sql_pipeline import run_gold_sql_pipeline
 
 
-def main() -> None:
-    source = Path("artifacts/t10/silver")
-    with TemporaryDirectory(dir="artifacts") as work:
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Verify production Gold SQL labels against Python reference on T10 telemetry.")
+    parser.add_argument(
+        "--silver-source",
+        type=Path,
+        default=Path("artifacts/t10/silver"),
+        help="T10 Silver telemetry directory.",
+    )
+    parser.add_argument(
+        "--work-parent",
+        type=Path,
+        default=Path("artifacts"),
+        help="Parent directory for temporary verification artifacts.",
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        default=Path("reports/data_quality/t19_label_sample.json"),
+        help="Output JSON report path.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    source = args.silver_source
+    args.work_parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=str(args.work_parent)) as work:
         root = Path(work)
         silver = root / "silver"
         silver.mkdir()
@@ -61,8 +88,10 @@ def main() -> None:
         report = {"input": "t10_20261125T190326Z", "selection": "first 24 lexical service IDs with providerRPC_MCR",
                   "services": len({r["service_id"] for r in expected}), "min_container_coverage": 0.8,
                   "verified_service_minutes": len(expected), "target_outcomes": dict(sorted(reasons.items()))}
-        Path("reports/data_quality/t19_label_sample.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

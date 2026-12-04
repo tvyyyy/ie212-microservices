@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 from typing import Any, Mapping, Sequence
 
 import duckdb
@@ -28,6 +30,8 @@ SUPPORTED_WORKLOADS: tuple[str, ...] = (
 WORKLOAD_ALIASES: dict[str, str] = {
     "join_hybrid_features": "join_metrics_resources_host",
 }
+
+_DUCKDB_TMP_DIRS: dict[int, Path] = {}
 
 
 def canonical_workload_name(name: str) -> str:
@@ -147,6 +151,19 @@ def _sql_list(paths: Sequence[str]) -> str:
     return "[" + ", ".join("'" + p.replace("'", "''") + "'" for p in paths) + "]"
 
 
+def _minute_expr(cols: set[str]) -> str:
+    if "minute_ts" in cols:
+        return "TRY_CAST(minute_ts AS BIGINT)"
+    if "timestamp" in cols:
+        return "(TRY_CAST(timestamp AS BIGINT) // 60000) * 60000"
+    return ""
+
+
+def _copy_sql(con: duckdb.DuckDBPyConnection, select_sql: str, dst: Path) -> None:
+    target = dst.as_posix().replace("'", "''")
+    con.execute(f"COPY ({select_sql}) TO '{target}' (FORMAT PARQUET, COMPRESSION 'ZSTD')")
+
+
 def materialize_nested_subsets(
     inputs: Mapping[str, Sequence[str]],
     *,
@@ -154,7 +171,12 @@ def materialize_nested_subsets(
     fractions: Sequence[float],
     memory_limit_gb: int = 4,
 ) -> dict[float, dict[str, list[str]]]:
-    """Create nested deterministic prefix subsets for fractions < 1.0; reuse originals for 1.0."""
+    """Create nested deterministic subsets for fractions < 1.0; reuse originals for 1.0.
+
+    Uses synchronized chronological minute windows for telemetry (`ms_rt_qps`, `ms_resource`, `node`)
+    so metric blocks and 30s/60s joins stay aligned, and deterministic partition prefixes for
+    sharded `calls_canonical` (or chronological minute windows when stored as a single file).
+    """
     base_dir = Path(subsets_dir)
     base_dir.mkdir(parents=True, exist_ok=True)
     sorted_fracs = sorted({round(float(f), 4) for f in fractions if 0.0 < float(f) <= 1.0})
@@ -167,41 +189,135 @@ def materialize_nested_subsets(
     if not fracs_lt_1:
         return out
 
+    tmp_dir = (base_dir / ".duckdb_tmp").resolve()
+    tmp_dir.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(":memory:")
     try:
         con.execute(f"SET memory_limit = '{max(1, int(memory_limit_gb))}GB'")
         con.execute("SET threads = 2")
+        con.execute(f"SET temp_directory = '{tmp_dir.as_posix().replace(chr(39), chr(39)*2)}'")
 
+        table_cols: dict[str, set[str]] = {}
         table_counts: dict[str, int] = {}
         for tbl_name, files in inputs.items():
             if not files:
+                table_cols[tbl_name] = set()
                 table_counts[tbl_name] = 0
                 continue
-            table_counts[tbl_name] = int(
-                con.execute(f"SELECT COUNT(*) FROM read_parquet({_sql_list(files)}, union_by_name=true)").fetchone()[0]
+            view_name = f"v_sub_{tbl_name}"
+            con.execute(
+                f"CREATE OR REPLACE TEMP VIEW {view_name} AS SELECT * FROM read_parquet({_sql_list(files)}, union_by_name=true)"
             )
+            table_cols[tbl_name] = {r[0] for r in con.execute(f"DESCRIBE {view_name}").fetchall()}
+            table_counts[tbl_name] = int(con.execute(f"SELECT COUNT(*) FROM {view_name}").fetchone()[0])
+
+        # Synchronized chronological minute support across telemetry tables
+        unique_minutes: list[int] = []
+        if inputs.get("ms_rt_qps") and _minute_expr(table_cols.get("ms_rt_qps", set())):
+            q_expr = _minute_expr(table_cols["ms_rt_qps"])
+            unique_minutes = [
+                int(r[0])
+                for r in con.execute(
+                    f"SELECT DISTINCT ({q_expr}) AS m FROM v_sub_ms_rt_qps WHERE ({q_expr}) IS NOT NULL AND ({q_expr}) >= 0 ORDER BY 1"
+                ).fetchall()
+            ]
+        if not unique_minutes:
+            tel_queries: list[str] = []
+            for tbl_name in ("ms_rt_qps", "ms_resource", "node"):
+                expr = _minute_expr(table_cols.get(tbl_name, set()))
+                if inputs.get(tbl_name) and expr:
+                    tel_queries.append(
+                        f"SELECT DISTINCT ({expr}) AS m FROM v_sub_{tbl_name} WHERE ({expr}) IS NOT NULL AND ({expr}) >= 0"
+                    )
+            if tel_queries:
+                unique_minutes = [
+                    int(r[0])
+                    for r in con.execute(
+                        f"SELECT DISTINCT m FROM ({' UNION '.join(tel_queries)}) ORDER BY 1"
+                    ).fetchall()
+                ]
+
+        # Call minute support (when calls_canonical has fewer than 4 partition files)
+        call_files = list(inputs.get("calls_canonical", ()))
+        call_cols = table_cols.get("calls_canonical", set())
+        call_ts_col = "timestamp_ms" if "timestamp_ms" in call_cols else ("timestamp" if "timestamp" in call_cols else None)
+        call_minutes: list[int] = []
+        if 0 < len(call_files) < 4 and call_ts_col is not None:
+            call_minutes = [
+                int(r[0])
+                for r in con.execute(
+                    f"""
+                    SELECT DISTINCT (TRY_CAST({call_ts_col} AS BIGINT) // 60000) * 60000 AS m
+                    FROM v_sub_calls_canonical
+                    WHERE TRY_CAST({call_ts_col} AS BIGINT) IS NOT NULL
+                      AND TRY_CAST({call_ts_col} AS BIGINT) >= 0
+                    ORDER BY 1
+                    """
+                ).fetchall()
+            ]
 
         for frac in fracs_lt_1:
             tag = f"frac_{int(round(frac * 1000)):04d}"
             fdir = base_dir / tag
             fdir.mkdir(parents=True, exist_ok=True)
             frac_map: dict[str, list[str]] = {}
+
+            tel_cutoff: int | None = None
+            if len(unique_minutes) >= 2:
+                k = max(1, int(math.ceil(frac * len(unique_minutes))))
+                tel_cutoff = unique_minutes[min(k - 1, len(unique_minutes) - 1)]
+
             for tbl_name, files in inputs.items():
                 if not files:
                     frac_map[tbl_name] = []
                     continue
-                total_rows = table_counts[tbl_name]
-                target_rows = max(1, int(math.ceil(frac * total_rows))) if total_rows > 0 else 0
+
+                if tbl_name == "calls_canonical" and len(files) >= 4:
+                    k_files = max(1, int(math.ceil(frac * len(files))))
+                    frac_map[tbl_name] = list(files[:k_files])
+                    continue
+
                 dst = (fdir / f"{tbl_name}.parquet").resolve()
                 if not dst.is_file():
-                    con.execute(
-                        f"COPY (SELECT * FROM read_parquet({_sql_list(files)}, union_by_name=true) LIMIT {target_rows}) "
-                        f"TO '{dst.as_posix().replace(chr(39), chr(39)*2)}' (FORMAT PARQUET, COMPRESSION 'ZSTD')"
-                    )
+                    if tbl_name == "calls_canonical" and len(call_minutes) >= 2 and call_ts_col is not None:
+                        ck = max(1, int(math.ceil(frac * len(call_minutes))))
+                        c_cutoff = call_minutes[min(ck - 1, len(call_minutes) - 1)]
+                        _copy_sql(
+                            con,
+                            f"""
+                            SELECT * FROM v_sub_calls_canonical
+                            WHERE TRY_CAST({call_ts_col} AS BIGINT) IS NOT NULL
+                              AND TRY_CAST({call_ts_col} AS BIGINT) >= 0
+                              AND (TRY_CAST({call_ts_col} AS BIGINT) // 60000) * 60000 <= {c_cutoff}
+                            """,
+                            dst,
+                        )
+                    elif tbl_name in ("ms_rt_qps", "ms_resource", "node") and tel_cutoff is not None:
+                        m_expr = _minute_expr(table_cols.get(tbl_name, set()))
+                        if m_expr:
+                            _copy_sql(
+                                con,
+                                f"""
+                                SELECT * FROM v_sub_{tbl_name}
+                                WHERE ({m_expr}) IS NOT NULL
+                                  AND ({m_expr}) >= 0
+                                  AND ({m_expr}) <= {tel_cutoff}
+                                """,
+                                dst,
+                            )
+                        else:
+                            total_rows = table_counts[tbl_name]
+                            target_rows = max(1, int(math.ceil(frac * total_rows))) if total_rows > 0 else 0
+                            _copy_sql(con, f"SELECT * FROM v_sub_{tbl_name} LIMIT {target_rows}", dst)
+                    else:
+                        total_rows = table_counts[tbl_name]
+                        target_rows = max(1, int(math.ceil(frac * total_rows))) if total_rows > 0 else 0
+                        _copy_sql(con, f"SELECT * FROM v_sub_{tbl_name} LIMIT {target_rows}", dst)
                 frac_map[tbl_name] = [dst.as_posix()]
             out[frac] = frac_map
     finally:
         con.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     return out
 
 
@@ -216,6 +332,15 @@ def init_engine(engine: str, *, cores: int, memory_limit_gb: int) -> Any:
         con = duckdb.connect(":memory:")
         con.execute(f"SET memory_limit = '{max(1, int(memory_limit_gb))}GB'")
         con.execute(f"SET threads = {max(1, int(cores))}")
+        tmp_base = os.environ.get("SPARK_LOCAL_DIRS", "").strip()
+        if tmp_base and Path(tmp_base).is_dir():
+            duck_tmp = Path(tempfile.mkdtemp(prefix="ie212_duckdb_", dir=tmp_base))
+        elif Path("/spark-tmp").is_dir():
+            duck_tmp = Path(tempfile.mkdtemp(prefix="ie212_duckdb_", dir="/spark-tmp"))
+        else:
+            duck_tmp = Path(tempfile.mkdtemp(prefix="ie212_duckdb_"))
+        con.execute(f"SET temp_directory = '{duck_tmp.resolve().as_posix().replace(chr(39), chr(39)*2)}'")
+        _DUCKDB_TMP_DIRS[id(con)] = duck_tmp
         return con
     if engine == "pandas":
         return {"cores": 1, "memory_limit_gb": int(memory_limit_gb)}
@@ -229,7 +354,9 @@ def init_engine(engine: str, *, cores: int, memory_limit_gb: int) -> Any:
             SparkSession.builder.appName(f"ie212-bench-c{cores}")
             .master(f"local[{max(1, int(cores))}]")
             .config("spark.driver.memory", f"{max(1, int(memory_limit_gb))}g")
-            .config("spark.sql.shuffle.partitions", str(max(4, int(cores) * 2)))
+            .config("spark.sql.shuffle.partitions", "64")
+            .config("spark.sql.adaptive.enabled", "true")
+            .config("spark.sql.adaptive.coalescePartitions.enabled", "true")
             .config("spark.ui.enabled", "false")
             .getOrCreate()
         )
@@ -242,7 +369,12 @@ def close_engine(engine: str, handle: Any) -> None:
     if handle is None:
         return
     if engine == "duckdb":
-        handle.close()
+        tmp_dir = _DUCKDB_TMP_DIRS.pop(id(handle), None)
+        try:
+            handle.close()
+        finally:
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
     elif engine == "spark":
         handle.stop()
 

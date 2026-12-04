@@ -5,10 +5,13 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ie212.benchmarks import detect_java_major_version, run_benchmark_suite, sample_process_tree_rss_mb
+from ie212.benchmarks.runner import _render_rq3_figures
+from ie212.benchmarks.workloads import execute_workload, materialize_nested_subsets
 from ie212.config import load_project_configs
 
 MINUTE_MS = 60_000
@@ -93,3 +96,83 @@ def test_benchmark_suite_equivalence_rss_and_spark_java_guard(tmp_path: Path) ->
 
     for p in summary["artifacts"].values():
         assert Path(p).is_file(), f"Missing benchmark artifact {p}"
+
+    sum_df = pd.read_csv(summary["artifacts"]["summary_csv"], keep_default_na=False)
+    assert "spill_mb" in sum_df.columns
+    assert set(sum_df["spill_mb"]) == {"NA"}
+
+
+def test_materialize_nested_subsets_preserves_metric_blocks_and_chronology(tmp_path: Path) -> None:
+    # Deliberately order all RT rows before all MCR rows, and reverse Node timestamps
+    qps_rows = []
+    res_rows = []
+    node_rows = []
+    for metric in ("providerRPC_RT", "providerRPC_MCR"):
+        for m in range(4):
+            qps_rows.append(
+                {
+                    "msname": "svc_a",
+                    "msinstanceid": "a_1",
+                    "timestamp": m * MINUTE_MS,
+                    "metric": metric,
+                    "value": 10.0 + m if metric == "providerRPC_RT" else 20.0 + m,
+                }
+            )
+    for m in reversed(range(4)):
+        node_rows.append({"nodeid": "n1", "timestamp": m * MINUTE_MS, "node_cpu_usage": 0.5 + 0.05 * m})
+        res_rows.append({"msname": "svc_a", "msinstanceid": "a_1", "nodeid": "n1", "timestamp": m * MINUTE_MS, "instance_cpu_usage": 0.2})
+
+    qps_p = tmp_path / "ms_rt_qps.parquet"
+    res_p = tmp_path / "ms_resource.parquet"
+    node_p = tmp_path / "node.parquet"
+    pq.write_table(pa.Table.from_pylist(qps_rows), qps_p)
+    pq.write_table(pa.Table.from_pylist(res_rows), res_p)
+    pq.write_table(pa.Table.from_pylist(node_rows), node_p)
+
+    subsets = materialize_nested_subsets(
+        {"ms_rt_qps": [qps_p.as_posix()], "ms_resource": [res_p.as_posix()], "node": [node_p.as_posix()]},
+        subsets_dir=tmp_path / "subs",
+        fractions=[0.5, 1.0],
+    )
+    sub_50 = subsets[0.5]
+    qps_50 = pd.read_parquet(sub_50["ms_rt_qps"][0])
+    assert set(qps_50["metric"]) == {"providerRPC_RT", "providerRPC_MCR"}
+    assert sorted(qps_50["timestamp"].unique()) == [0, MINUTE_MS]
+    # Both DuckDB and Pandas produce identical joined counts on the synchronized 50% window
+    import duckdb
+
+    con = duckdb.connect(":memory:")
+    try:
+        d_res = execute_workload(engine="duckdb", workload="join_metrics_resources_host", handle=con, inputs=sub_50)
+        p_res = execute_workload(engine="pandas", workload="join_metrics_resources_host", handle=None, inputs=sub_50)
+        assert d_res["row_count"] == p_res["row_count"] == 2
+        assert d_res["checksum"] == p_res["checksum"]
+    finally:
+        con.close()
+
+
+def test_rq3_per_workload_figure_rendering_handles_oom_without_bias(tmp_path: Path) -> None:
+    size_results = [
+        {"workload": "aggregate_metrics", "engine": "duckdb", "fraction": 0.5, "status": "ok", "t_exec_median_sec": 1.0, "peak_rss_mb": 100.0},
+        {"workload": "aggregate_metrics", "engine": "pandas", "fraction": 0.5, "status": "ok", "t_exec_median_sec": 4.0, "peak_rss_mb": 2000.0},
+        {"workload": "aggregate_metrics", "engine": "duckdb", "fraction": 1.0, "status": "ok", "t_exec_median_sec": 2.0, "peak_rss_mb": 150.0},
+        {"workload": "aggregate_metrics", "engine": "pandas", "fraction": 1.0, "status": "oom", "peak_rss_mb": 5600.0},
+        {"workload": "aggregate_edges", "engine": "duckdb", "fraction": 0.5, "status": "ok", "t_exec_median_sec": 0.4, "peak_rss_mb": 90.0},
+        {"workload": "aggregate_edges", "engine": "pandas", "fraction": 0.5, "status": "ok", "t_exec_median_sec": 0.5, "peak_rss_mb": 180.0},
+        {"workload": "aggregate_edges", "engine": "duckdb", "fraction": 1.0, "status": "ok", "t_exec_median_sec": 0.8, "peak_rss_mb": 110.0},
+        {"workload": "aggregate_edges", "engine": "pandas", "fraction": 1.0, "status": "ok", "t_exec_median_sec": 1.0, "peak_rss_mb": 300.0},
+    ]
+    core_results = [
+        {"workload": "aggregate_edges", "engine": "duckdb", "cores": 1, "status": "ok", "speedup_vs_min_cores": 1.0},
+        {"workload": "aggregate_edges", "engine": "duckdb", "cores": 2, "status": "ok", "speedup_vs_min_cores": 1.8},
+    ]
+    p_lat, p_rss, p_cs = _render_rq3_figures(
+        size_results=size_results,
+        core_results=core_results,
+        workloads=["aggregate_metrics", "aggregate_edges"],
+        cs_workloads=["aggregate_edges"],
+        fig_root=tmp_path,
+        scope_note="unit_test_oom",
+    )
+    for p in (p_lat, p_rss, p_cs):
+        assert Path(p).is_file() and Path(p).stat().st_size > 0

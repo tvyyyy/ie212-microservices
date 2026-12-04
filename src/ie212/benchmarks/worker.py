@@ -60,6 +60,7 @@ def run_worker(argv: Sequence[str] | None = None) -> int:
                 "engine": args.engine,
                 "workload": workload,
                 "cores": args.cores,
+                "spill_mb": "NA",
                 "reason": msg,
             }
             print(RESULT_PREFIX + json.dumps(payload), flush=True)
@@ -102,6 +103,7 @@ def run_worker(argv: Sequence[str] | None = None) -> int:
             "t_exec_median_sec": t_med,
             "t_exec_iqr_sec": t_iqr,
             "t_total_median_sec": float(t_init_sec + t_med),
+            "spill_mb": "NA",
             "row_count": int(last_res.get("row_count", 0)),
             "checksum": float(last_res.get("checksum", 0.0)),
             "secondary_checksum": float(last_res.get("secondary_checksum", 0.0)),
@@ -114,6 +116,7 @@ def run_worker(argv: Sequence[str] | None = None) -> int:
             "engine": args.engine,
             "workload": workload,
             "cores": int(args.cores),
+            "spill_mb": "NA",
             "error": str(exc),
         }
         print(RESULT_PREFIX + json.dumps(payload), flush=True)

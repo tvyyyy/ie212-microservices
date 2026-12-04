@@ -62,10 +62,10 @@ feature_sets:
       - "train_service_mean_mcr"
 
   B:
-    extends: "A"
-    description: "A + structural centrality from train_only service dependency graph via NetworKit."
+    extends: "A_id"
+    description: "A_id + causal pre-t structural centrality (expanding every 60m capped by train_end_minute, or train_only warmup) via NetworKit."
     graph_engine: "networkit"
-    snapshot_policy: "train_only"
+    snapshot_policy: "expanding_or_train_only"
     remove_self_loops: true
     edge_weight_column: "observed_call_count"
     unseen_service_flag: "is_unseen_in_train_graph"

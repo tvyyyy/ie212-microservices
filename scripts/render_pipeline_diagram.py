@@ -253,8 +253,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Render IE212 pipeline diagram.")
     parser.add_argument(
         "--output",
-        default=str(Path(__file__).resolve().parents[2] / "pipeline.png"),
-        help="Destination PNG path (default: workspace root pipeline.png).",
+        default=str(Path(__file__).resolve().parents[1] / "reports" / "figures" / "pipeline.png"),
+        help="Destination PNG path (default: reports/figures/pipeline.png).",
     )
     args = parser.parse_args(argv)
     path = render_diagram(args.output)

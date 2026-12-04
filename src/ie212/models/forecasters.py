@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import inspect
 import json
 import math
 from pathlib import Path
@@ -312,10 +313,14 @@ class GlobalLightGBMForecaster:
             if cat_cols:
                 fit_kwargs["categorical_feature"] = cat_cols
             if self.early_stopping_rounds > 0:
-                fit_kwargs["eval_set"] = [(X_va, y_va)]
                 fit_kwargs["callbacks"] = [
                     lgb.early_stopping(stopping_rounds=self.early_stopping_rounds, verbose=False)
                 ]
+                if "eval_X" in inspect.signature(reg.fit).parameters:
+                    fit_kwargs["eval_X"] = X_va
+                    fit_kwargs["eval_y"] = y_va
+                else:
+                    fit_kwargs["eval_set"] = [(X_va, y_va)]
             reg.fit(X_tr, y_tr, **fit_kwargs)
             preds = _inverse_target(reg.predict(X_va), self.target_transform)
             mae = float(np.mean(np.abs(y_va_raw - preds)))
