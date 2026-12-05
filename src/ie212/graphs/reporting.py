@@ -586,6 +586,23 @@ def export_luo_2021_comparison_tables(
                         scope_note,
                     ]
                 )
+            pc = sensitivity.get("partition_convergence") or {}
+            if pc.get("available"):
+                tot_parts = int(pc.get("total_partitions", 0))
+                for step in pc.get("steps", ()):
+                    frac = float(step.get("fraction", 0.0))
+                    writer.writerow(
+                        [
+                            "partition_convergence",
+                            f"partitions_{int(round(frac * 100))}pct",
+                            int(step.get("trace_count", 0)),
+                            int(step.get("partition_count", 0)),
+                            f"{float(step.get('size_mean', 0.0)):.4f}",
+                            f"depth_mean={float(step.get('depth_mean', 0.0)):.4f}",
+                            f"partitions={int(step.get('partition_count', 0))}/{tot_parts}",
+                            scope_note,
+                        ]
+                    )
         exported["sensitivity_csv"] = str(sens_csv)
 
         sens_tex = tab_root / "rq1_sensitivity.tex"
@@ -608,6 +625,17 @@ def export_luo_2021_comparison_tables(
                 f"-- & {float(tc.get('size_mean', 0.0)):.4f} & "
                 f"Depth={float(tc.get('depth_mean', 0.0)):.4f} \\\\"
             )
+        pc = sensitivity.get("partition_convergence") or {}
+        if pc.get("available"):
+            tot_parts = int(pc.get("total_partitions", 0))
+            for step in pc.get("steps", ()):
+                frac = float(step.get("fraction", 0.0))
+                vname = f"partitions_{int(round(frac * 100))}pct"
+                stex_lines.append(
+                    f"Partition conv. & {_tex_escape(vname)} & {int(step.get('trace_count', 0))} & "
+                    f"{int(step.get('partition_count', 0))} & {float(step.get('size_mean', 0.0)):.4f} & "
+                    f"Depth={float(step.get('depth_mean', 0.0)):.4f} ({int(step.get('partition_count', 0))}/{tot_parts} parts) \\\\"
+                )
         stex_lines.extend([r"\hline", r"\end{tabular}", ""])
         sens_tex_txt = "\n".join(stex_lines)
         _validate_no_windows_paths(sens_tex_txt)

@@ -3,11 +3,27 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import streamlit as st
 
 from ie212.dashboard_data import load_dashboard_bundle, load_predictions_preview
+
+
+def _render_preliminary_rq1_diagnostics(tables: dict[str, Any]) -> None:
+    if tables["rq1_trace_profile"] is not None or tables["rq1_dependencies"] is not None:
+        st.subheader("Observed CASPER topology · 12-hour Bronze cohort")
+        if tables["rq1_trace_profile"] is not None:
+            st.caption("Trace sizes below count source observations before Silver pairs RPC sides.")
+            st.dataframe(tables["rq1_trace_profile"], hide_index=True, width="stretch")
+        if tables["rq1_dependencies"] is not None:
+            st.caption("Directed edges count distinct caller–callee pairs with known endpoints, excluding self-loops.")
+            st.dataframe(tables["rq1_dependencies"], hide_index=True, width="stretch")
+    if tables["t36_degree_sample"] is not None:
+        st.subheader("Degree and telemetry · first 10 minutes")
+        st.caption("T36 ranks matched services by total degree. Each median summarizes services in that tier.")
+        st.dataframe(tables["t36_degree_sample"], hide_index=True, width="stretch")
 
 
 def main() -> None:
@@ -47,10 +63,10 @@ def main() -> None:
         c1, c2 = st.columns(2)
         with c1:
             st.markdown("**T06 Sample Profile (10,532,550 rows)**")
-            st.dataframe(pd.DataFrame(bundle["t06_audited"]), use_container_width=True)
+            st.dataframe(pd.DataFrame(bundle["t06_audited"]), width="stretch")
         with c2:
-            st.markdown("**T10 Silver Acceptance Gates**")
-            st.dataframe(pd.DataFrame(bundle["t10_audited"]), use_container_width=True)
+            st.markdown("**T10 Silver Acceptance Gates (0–10m Dev Sample)**")
+            st.dataframe(pd.DataFrame(bundle["t10_audited"]), width="stretch")
 
         st.subheader("Chronological Split Boundaries & Common Cohort Funnel")
         sc1, sc2 = st.columns(2)
@@ -82,25 +98,23 @@ def main() -> None:
 
     with tab2:
         tables = bundle["tables"]
-        if tables["rq1_trace_profile"] is not None or tables["rq1_dependencies"] is not None:
-            st.subheader("Observed CASPER topology · 12-hour Bronze cohort")
-            if tables["rq1_trace_profile"] is not None:
-                st.caption("Trace sizes below count source observations before Silver pairs RPC sides.")
-                st.dataframe(tables["rq1_trace_profile"], hide_index=True)
-            if tables["rq1_dependencies"] is not None:
-                st.caption("Directed edges count distinct caller–callee pairs with known endpoints, excluding self-loops.")
-                st.dataframe(tables["rq1_dependencies"], hide_index=True)
-        if tables["t36_degree_sample"] is not None:
-            st.subheader("Degree and telemetry · first 10 minutes")
-            st.caption("T36 ranks matched services by total degree. Each median summarizes services in that tier.")
-            st.dataframe(tables["t36_degree_sample"], hide_index=True)
+        has_prelim = any(
+            tables[k] is not None
+            for k in ("rq1_trace_profile", "rq1_dependencies", "t36_degree_sample")
+        )
+        if has_prelim:
+            if tables["rq1_centrality_tiers"] is not None:
+                with st.expander("Preliminary Bronze & 10-minute Sample Diagnostics", expanded=False):
+                    _render_preliminary_rq1_diagnostics(tables)
+            else:
+                _render_preliminary_rq1_diagnostics(tables)
 
         st.subheader("Gold call-graph topology & Luo et al. (2021) comparison")
         if bundle["tables"]["luo_comparison"] is not None:
-            st.dataframe(bundle["tables"]["luo_comparison"], use_container_width=True)
+            st.dataframe(bundle["tables"]["luo_comparison"], width="stretch")
         if bundle["tables"]["rq1_sensitivity"] is not None:
             st.markdown("**Topology & Trace Completeness Sensitivity**")
-            st.dataframe(bundle["tables"]["rq1_sensitivity"], use_container_width=True)
+            st.dataframe(bundle["tables"]["rq1_sensitivity"], width="stretch")
         cdf = tables["rq1_centrality"]
         if cdf is None or cdf.empty:
             st.caption("Service rankings will appear when the RQ1 graph stage exports its centrality table.")
@@ -117,14 +131,14 @@ def main() -> None:
                     maximum = min(100, len(matches))
                     top_k = st.slider("Services to display", 1, maximum, min(20, maximum)) if maximum > 1 else 1
                     ranked = matches.sort_values([metric, "service_id"], ascending=[False, True])
-                    st.dataframe(ranked.head(top_k), hide_index=True)
+                    st.dataframe(ranked.head(top_k), hide_index=True, width="stretch")
 
         if bundle["tables"]["rq1_centrality_tiers"] is not None:
             st.markdown("**Centrality Tiers vs. Telemetry Load / Latency (T36 Non-Causal Association)**")
-            st.dataframe(bundle["tables"]["rq1_centrality_tiers"], use_container_width=True)
+            st.dataframe(bundle["tables"]["rq1_centrality_tiers"], width="stretch")
         if bundle["tables"]["rq1_centrality_corr"] is not None:
             st.markdown("**Spearman Rank Correlations (Holm-Adjusted)**")
-            st.dataframe(bundle["tables"]["rq1_centrality_corr"], use_container_width=True)
+            st.dataframe(bundle["tables"]["rq1_centrality_corr"], width="stretch")
 
         fig_cols = st.columns(2)
         for idx, fname in enumerate(
@@ -138,18 +152,18 @@ def main() -> None:
         ):
             fpath = bundle["figures"].get(fname)
             if fpath:
-                fig_cols[idx % 2].image(str(fpath), caption=fname, use_container_width=True)
+                fig_cols[idx % 2].image(str(fpath), caption=fname, width="stretch")
 
     with tab3:
         st.subheader("RQ2 Next-Minute Mean RPC Latency Forecasting (A -> A_id -> B -> B_dynamic -> C)")
         if bundle["tables"]["rq2_metrics"] is not None:
-            st.dataframe(bundle["tables"]["rq2_metrics"], use_container_width=True)
+            st.dataframe(bundle["tables"]["rq2_metrics"], width="stretch")
         else:
             st.caption("`rq2_metrics_summary.csv` not yet generated.")
 
         if bundle["tables"]["rq2_ablation"] is not None:
             st.markdown("**Holm-Bonferroni Paired Wilcoxon & 15-min Moving-Block Bootstrap Contrasts**")
-            st.dataframe(bundle["tables"]["rq2_ablation"], use_container_width=True)
+            st.dataframe(bundle["tables"]["rq2_ablation"], width="stretch")
 
         svcs = bundle["available_test_services"]
         if svcs:
@@ -173,7 +187,7 @@ def main() -> None:
         ):
             fpath = bundle["figures"].get(fname)
             if fpath:
-                rq2_figs[idx].image(str(fpath), caption=fname, use_container_width=True)
+                rq2_figs[idx].image(str(fpath), caption=fname, width="stretch")
 
         if bundle["rq2_summary"] and isinstance(bundle["rq2_summary"], dict):
             ext = bundle["rq2_summary"].get("super_service_extension")
@@ -187,7 +201,7 @@ def main() -> None:
             st.markdown("**Output Equivalence Checksum Audit**")
             st.json(bundle["rq3_equiv"])
         if bundle["tables"]["rq3_summary"] is not None:
-            st.dataframe(bundle["tables"]["rq3_summary"], use_container_width=True)
+            st.dataframe(bundle["tables"]["rq3_summary"], width="stretch")
         else:
             st.caption("`rq3_benchmark_summary.csv` not yet generated.")
 
@@ -201,7 +215,7 @@ def main() -> None:
         ):
             fpath = bundle["figures"].get(fname)
             if fpath:
-                rq3_figs[idx].image(str(fpath), caption=fname, use_container_width=True)
+                rq3_figs[idx].image(str(fpath), caption=fname, width="stretch")
 
 
 if __name__ == "__main__":

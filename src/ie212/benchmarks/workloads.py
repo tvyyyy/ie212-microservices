@@ -164,6 +164,33 @@ def _copy_sql(con: duckdb.DuckDBPyConnection, select_sql: str, dst: Path) -> Non
     con.execute(f"COPY ({select_sql}) TO '{target}' (FORMAT PARQUET, COMPRESSION 'ZSTD')")
 
 
+def _resolve_duckdb_temp_dir(fallback_parent: Path | None = None) -> Path:
+    for env_key in ("IE212_BENCH_WORKER_TMP", "TMPDIR", "SPARK_LOCAL_DIRS"):
+        raw_val = os.environ.get(env_key, "").strip()
+        if not raw_val:
+            continue
+        first_val = raw_val.split(",")[0].strip()
+        if first_val:
+            try:
+                base = Path(first_val)
+                base.mkdir(parents=True, exist_ok=True)
+                return Path(tempfile.mkdtemp(prefix="ie212_duckdb_", dir=str(base)))
+            except OSError:
+                continue
+    if fallback_parent is not None:
+        try:
+            fallback_parent.mkdir(parents=True, exist_ok=True)
+            return Path(tempfile.mkdtemp(prefix=".duckdb_tmp_", dir=str(fallback_parent)))
+        except OSError:
+            pass
+    if Path("/spark-tmp").is_dir():
+        try:
+            return Path(tempfile.mkdtemp(prefix="ie212_duckdb_", dir="/spark-tmp"))
+        except OSError:
+            pass
+    return Path(tempfile.mkdtemp(prefix="ie212_duckdb_"))
+
+
 def materialize_nested_subsets(
     inputs: Mapping[str, Sequence[str]],
     *,
@@ -189,8 +216,7 @@ def materialize_nested_subsets(
     if not fracs_lt_1:
         return out
 
-    tmp_dir = (base_dir / ".duckdb_tmp").resolve()
-    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = _resolve_duckdb_temp_dir(base_dir).resolve()
     con = duckdb.connect(":memory:")
     try:
         con.execute(f"SET memory_limit = '{max(1, int(memory_limit_gb))}GB'")
@@ -316,8 +342,11 @@ def materialize_nested_subsets(
                 frac_map[tbl_name] = [dst.as_posix()]
             out[frac] = frac_map
     finally:
-        con.close()
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        try:
+            con.close()
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            shutil.rmtree(base_dir / ".duckdb_tmp", ignore_errors=True)
     return out
 
 
@@ -332,13 +361,7 @@ def init_engine(engine: str, *, cores: int, memory_limit_gb: int) -> Any:
         con = duckdb.connect(":memory:")
         con.execute(f"SET memory_limit = '{max(1, int(memory_limit_gb))}GB'")
         con.execute(f"SET threads = {max(1, int(cores))}")
-        tmp_base = os.environ.get("SPARK_LOCAL_DIRS", "").strip()
-        if tmp_base and Path(tmp_base).is_dir():
-            duck_tmp = Path(tempfile.mkdtemp(prefix="ie212_duckdb_", dir=tmp_base))
-        elif Path("/spark-tmp").is_dir():
-            duck_tmp = Path(tempfile.mkdtemp(prefix="ie212_duckdb_", dir="/spark-tmp"))
-        else:
-            duck_tmp = Path(tempfile.mkdtemp(prefix="ie212_duckdb_"))
+        duck_tmp = _resolve_duckdb_temp_dir()
         con.execute(f"SET temp_directory = '{duck_tmp.resolve().as_posix().replace(chr(39), chr(39)*2)}'")
         _DUCKDB_TMP_DIRS[id(con)] = duck_tmp
         return con

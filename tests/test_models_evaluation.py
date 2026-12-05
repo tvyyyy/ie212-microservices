@@ -19,7 +19,11 @@ from ie212.evaluation.metrics import (
 )
 from ie212.features.builder import build_feature_sets_from_gold
 from ie212.gold.sql_pipeline import run_gold_sql_pipeline
-from ie212.models.forecasters import GlobalLightGBMForecaster, train_rq2_models_from_features
+from ie212.models.forecasters import (
+    GlobalLightGBMForecaster,
+    RidgeForecaster,
+    train_rq2_models_from_features,
+)
 
 MINUTE_MS = 60_000
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -130,6 +134,12 @@ def test_train_evaluate_t45b_and_super_service_extension(tmp_path: Path) -> None
         n_jobs_override=1,
     )
     assert train_sum["status"] == "completed"
+    ridge_runs = [row for row in train_sum["models"] if row["model_name"] == "ridge"]
+    assert len(ridge_runs) == 5
+    for row in ridge_runs:
+        assert row["selection_split"] == "validation"
+        assert row["selection_rows"] > 0
+        assert row["selection_mae_ms"] == pytest.approx(row["val_mae"])
     lightgbm_runs = [row for row in train_sum["models"] if row["model_name"] == "lightgbm"]
     assert len(lightgbm_runs) == 5
     for row in lightgbm_runs:
@@ -170,7 +180,10 @@ def test_train_evaluate_t45b_and_super_service_extension(tmp_path: Path) -> None
     assert train_sum["run_id"]
     np.testing.assert_array_equal(preds_df["y_true"], preds_df["y_true_mean_rpc_rt_ms"])
     np.testing.assert_array_equal(preds_df["y_pred"], preds_df["y_pred_mean_rpc_rt_ms"])
-    assert all(f["has_valid_target"] and not f["is_train_warmup"] for f in preds_df["quality_flags"])
+    assert all(
+        f["has_valid_target"] and not f["is_train_warmup"] and "is_unseen_in_train_graph" in f
+        for f in preds_df["quality_flags"]
+    )
     errors = pd.read_csv(eval_sum["artifacts"]["service_error_csv"])
     reference = preds_df.query("split == 'test'").copy()
     reference["absolute_error"] = (reference["y_pred"] - reference["y_true"]).abs()
@@ -192,6 +205,69 @@ def test_lightgbm_cannot_select_trials_on_train_when_validation_is_empty():
     with pytest.raises(ValueError, match="nonempty validation split"):
         model.fit(train, train.iloc[:0])
     assert model.trials_evaluated == 0
+
+
+def test_ridge_and_train_pipeline_reject_empty_val_and_export_nullable_unseen_flag(
+    tmp_path: Path,
+) -> None:
+    train = pd.DataFrame({"x": [1.0, 2.0, 3.0], "y_mean_rpc_rt_ms": [5.0, 10.0, 15.0]})
+    ridge = RidgeForecaster(["x"], alphas=[0.1, 1.0])
+    with pytest.raises(ValueError, match="nonempty validation split"):
+        ridge.fit(train, None)
+    with pytest.raises(ValueError, match="nonempty validation split"):
+        ridge.fit(train, train.iloc[:0])
+
+    _, features = _build_rq2_dataset(tmp_path, n_minutes=24, calls_per_min=5)
+    cfgs = load_project_configs(REPO_ROOT / "configs", dotenv_path=REPO_ROOT / ".env.none", environ={})
+    feat_path = features / "features_table.parquet"
+    base_df = pd.read_parquet(feat_path)
+
+    # 1. Empty validation split must raise ValueError instead of silently selecting on Train
+    no_val_dir = tmp_path / "features_no_val"
+    no_val_dir.mkdir(parents=True)
+    (no_val_dir / "feature_manifest.json").write_text(
+        (features / "feature_manifest.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    base_df.loc[base_df["split"] != "validation"].to_parquet(no_val_dir / "features_table.parquet", index=False)
+    with pytest.raises(ValueError, match="Insufficient modeling rows"):
+        train_rq2_models_from_features(
+            features_dir=no_val_dir,
+            output_dir=tmp_path / "models_no_val",
+            experiments_cfg=cfgs["experiments"],
+            max_trials_override=1,
+            n_jobs_override=1,
+        )
+
+    # 2. Nullable booleans/NaNs in quality flags + unseen service flag export cleanly without ArrowInvalid
+    nullable_dir = tmp_path / "features_nullable"
+    nullable_dir.mkdir(parents=True)
+    (nullable_dir / "feature_manifest.json").write_text(
+        (features / "feature_manifest.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    mod_df = base_df.copy()
+    mod_df["has_features_b"] = mod_df["has_features_b"].astype("boolean")
+    mod_df.loc[mod_df["split"] == "test", "has_features_b"] = pd.NA
+    mod_df["is_unseen_in_train_graph"] = pd.Series(
+        [True if s == "auth" else (pd.NA if s == "gateway" else False) for s in mod_df["service_id"]],
+        dtype="boolean",
+    )
+    mod_df.to_parquet(nullable_dir / "features_table.parquet", index=False)
+
+    out_models = tmp_path / "models_nullable"
+    res = train_rq2_models_from_features(
+        features_dir=nullable_dir,
+        output_dir=out_models,
+        experiments_cfg=cfgs["experiments"],
+        max_trials_override=1,
+        n_jobs_override=1,
+        cohort_only=False,
+    )
+    assert res["status"] == "completed"
+    exported_preds = pd.read_parquet(out_models / "predictions.parquet")
+    auth_flags = exported_preds.loc[exported_preds["service_id"] == "auth", "quality_flags"].tolist()
+    gw_flags = exported_preds.loc[exported_preds["service_id"] == "gateway", "quality_flags"].tolist()
+    assert auth_flags and all(f["is_unseen_in_train_graph"] is True for f in auth_flags)
+    assert gw_flags and all(f["is_unseen_in_train_graph"] is False for f in gw_flags)
 
 
 def test_super_service_p95_enforces_rpc_only_and_train_only_selection(tmp_path: Path) -> None:

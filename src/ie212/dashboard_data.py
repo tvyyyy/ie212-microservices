@@ -61,15 +61,22 @@ def load_predictions_preview(
     """Load available test service IDs and a bounded prediction slice via DuckDB."""
     pred_path = models_dir / "predictions.parquet"
     if not pred_path.is_file():
+        pred_path = models_dir / "predictions_test_only.parquet"
+    if not pred_path.is_file():
         return [], pd.DataFrame()
 
     lit = "'" + pred_path.resolve().as_posix().replace("'", "''") + "'"
     con = duckdb.connect(":memory:")
     try:
+        cols = {
+            str(r[0])
+            for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({lit})").fetchall()
+        }
+        split_filter = "split = 'test'" if "split" in cols else "TRUE"
         svcs = [
             str(r[0])
             for r in con.execute(
-                f"SELECT DISTINCT service_id FROM read_parquet({lit}) WHERE split = 'test' ORDER BY 1 LIMIT 200"
+                f"SELECT DISTINCT service_id FROM read_parquet({lit}) WHERE {split_filter} ORDER BY 1 LIMIT 200"
             ).fetchall()
         ]
         target_svc = service_id if (service_id in svcs) else (svcs[0] if svcs else None)
@@ -80,7 +87,7 @@ def load_predictions_preview(
             f"""
             SELECT service_id, target_minute, model_name, feature_set, y_true, y_pred
             FROM read_parquet({lit})
-            WHERE split = 'test' AND service_id = {svc_lit}
+            WHERE {split_filter} AND service_id = {svc_lit}
             ORDER BY target_minute, model_name, feature_set
             LIMIT {max(1, int(limit))}
             """

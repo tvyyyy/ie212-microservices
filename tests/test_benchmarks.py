@@ -176,3 +176,74 @@ def test_rq3_per_workload_figure_rendering_handles_oom_without_bias(tmp_path: Pa
     )
     for p in (p_lat, p_rss, p_cs):
         assert Path(p).is_file() and Path(p).stat().st_size > 0
+
+
+def test_benchmark_suite_cleans_stale_and_failing_subsets_tmp(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import pytest
+    import ie212.benchmarks.runner as runner_mod
+
+    silver, gold, bronze = _write_bench_inputs(tmp_path)
+    cfgs = load_project_configs(REPO_ROOT / "configs", dotenv_path=REPO_ROOT / ".env.none", environ={})
+
+    out_dir = tmp_path / "bench_clean"
+    stale_dir = out_dir / "_subsets_tmp" / "frac_0500"
+    stale_dir.mkdir(parents=True)
+    stale_marker = stale_dir / "stale_leftover.parquet"
+    stale_marker.write_bytes(b"corrupt_stale_bytes")
+
+    custom_tmp = tmp_path / "custom_tmpdir"
+    custom_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(custom_tmp))
+
+    summary = run_benchmark_suite(
+        silver_dir=silver,
+        gold_dir=gold,
+        bronze_dir=bronze,
+        benchmarks_cfg=cfgs["benchmarks"],
+        output_dir=out_dir,
+        tables_dir=tmp_path / "tables",
+        figures_dir=tmp_path / "figures",
+        engines_override=["duckdb"],
+        workloads_override=["aggregate_metrics"],
+        fractions_override=[0.5, 1.0],
+        cores_override=1,
+        scaling_cores_override=[1],
+        warmup_runs_override=0,
+        timed_runs_override=1,
+        timeout_seconds_override=30,
+        scope_note="unit_test_cleanup",
+    )
+    assert summary["status"] == "completed"
+    assert not (out_dir / "_subsets_tmp").exists()
+    assert list(custom_tmp.iterdir()) == []
+
+    # Simulate failure mid-materialization after writing partial _subsets_tmp files
+    def _failing_materialize(*_args, subsets_dir, **_kwargs):
+        p = Path(subsets_dir) / "frac_0100"
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "partial.parquet").write_bytes(b"partial")
+        raise RuntimeError("simulated disk exhaustion during subset materialization")
+
+    monkeypatch.setattr(runner_mod, "materialize_nested_subsets", _failing_materialize)
+    with pytest.raises(RuntimeError, match="simulated disk exhaustion"):
+        run_benchmark_suite(
+            silver_dir=silver,
+            gold_dir=gold,
+            bronze_dir=bronze,
+            benchmarks_cfg=cfgs["benchmarks"],
+            output_dir=out_dir,
+            tables_dir=tmp_path / "tables",
+            figures_dir=tmp_path / "figures",
+            engines_override=["duckdb"],
+            workloads_override=["aggregate_metrics"],
+            fractions_override=[0.1, 1.0],
+            cores_override=1,
+            scaling_cores_override=[1],
+            warmup_runs_override=0,
+            timed_runs_override=1,
+            timeout_seconds_override=30,
+            scope_note="unit_test_fail_cleanup",
+        )
+    assert not (out_dir / "_subsets_tmp").exists()

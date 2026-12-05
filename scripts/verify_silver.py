@@ -4,6 +4,7 @@ import argparse
 from collections.abc import Sequence
 import json
 from pathlib import Path
+import shutil
 import duckdb
 from ie212.quality.sample_profile import literal, ident, records
 
@@ -12,14 +13,15 @@ def verify(report_path: Path, snapshots: Path, first_run: Path | None = None):
     report = json.loads(report_path.read_text(encoding="utf-8"))
     if report["status"] != "passed":
         raise ValueError("Silver must finish successfully before independent verification")
-    connection = duckdb.connect()
-    connection.execute("SET memory_limit='1GB'")
-    connection.execute("SET threads=2")
     spill = snapshots.parent / "verify-spill"
     spill.mkdir(parents=True, exist_ok=True)
-    connection.execute(f"SET temp_directory={literal(spill)}")
+    connection: duckdb.DuckDBPyConnection | None = None
     checks = {}
     try:
+        connection = duckdb.connect()
+        connection.execute("SET memory_limit='1GB'")
+        connection.execute("SET threads=2")
+        connection.execute(f"SET temp_directory={literal(spill)}")
         for dataset, stats in report["datasets"].items():
             name = {"oss_node":"node", "oss_msresource":"ms_resource", "oss_msrtqps":"ms_rt_qps"}[dataset]
             entities = ["nodeid"] if dataset == "oss_node" else ["msname", "msinstanceid"]
@@ -79,7 +81,11 @@ def verify(report_path: Path, snapshots: Path, first_run: Path | None = None):
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps({"independent_verification": "passed", "datasets": list(checks), "rerun": report.get("rerun_comparison")},indent=2))
     finally:
-        connection.close()
+        try:
+            if connection is not None:
+                connection.close()
+        finally:
+            shutil.rmtree(spill, ignore_errors=True)
 
 
 def build_parser() -> argparse.ArgumentParser:

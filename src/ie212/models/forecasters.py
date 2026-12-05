@@ -20,6 +20,24 @@ from sklearn.linear_model import Ridge
 from sklearn.preprocessing import StandardScaler
 
 FEATURE_SETS_ORDER: tuple[str, ...] = ("A", "A_id", "B", "B_dynamic", "C")
+_QUALITY_FLAG_COLS: tuple[str, ...] = (
+    "has_valid_target",
+    "is_train_warmup",
+    "has_features_a",
+    "has_features_b",
+    "has_features_c",
+    "is_unseen_in_train_graph",
+)
+
+
+def _coerce_bool_series(series: pd.Series) -> pd.Series:
+    if pd.api.types.is_bool_dtype(series.dtype) and not series.isna().any():
+        return series.astype(bool)
+    return pd.Series(
+        [False if pd.isna(v) else bool(v) for v in series],
+        index=series.index,
+        dtype=bool,
+    )
 
 
 def _transform_target(y: np.ndarray, mode: str) -> np.ndarray:
@@ -175,6 +193,8 @@ class RidgeForecaster:
         val_df: pd.DataFrame | None = None,
         target_col: str = "y_mean_rpc_rt_ms",
     ) -> "RidgeForecaster":
+        if val_df is None or val_df.empty:
+            raise ValueError("Ridge tuning requires a nonempty validation split after cohort filtering.")
         X_tr_raw = train_df[self.feature_columns].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
         y_tr_raw = train_df[target_col].to_numpy(dtype=float)
         y_tr = _transform_target(y_tr_raw, self.target_transform)
@@ -182,15 +202,11 @@ class RidgeForecaster:
         X_tr_imp = self.imputer.fit_transform(X_tr_raw)
         X_tr = self.scaler.fit_transform(X_tr_imp)
 
-        has_val = val_df is not None and len(val_df) > 0
-        if has_val:
-            assert val_df is not None
-            X_va_raw = val_df[self.feature_columns].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
-            X_va = self.scaler.transform(self.imputer.transform(X_va_raw))
-            y_va_raw = val_df[target_col].to_numpy(dtype=float)
-        else:
-            X_va = X_tr
-            y_va_raw = y_tr_raw
+        X_va_raw = val_df[self.feature_columns].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+        X_va = self.scaler.transform(self.imputer.transform(X_va_raw))
+        y_va_raw = val_df[target_col].to_numpy(dtype=float)
+        if len(X_va) == 0 or len(y_va_raw) == 0:
+            raise ValueError("Ridge tuning requires a nonempty validation split after cohort filtering.")
 
         best_model: Ridge | None = None
         best_alpha = self.alphas[0]
@@ -385,19 +401,19 @@ def train_rq2_models_from_features(
     df = pd.read_parquet(feat_path)
     if cohort_only:
         mask = (
-            df["has_valid_target"].fillna(False).astype(bool)
+            _coerce_bool_series(df["has_valid_target"])
             & df["split"].isin(["train", "validation", "test"])
-            & (~df["is_train_warmup"].fillna(False).astype(bool))
-            & df["has_features_a"].fillna(False).astype(bool)
-            & df["has_features_b"].fillna(False).astype(bool)
-            & df["has_features_c"].fillna(False).astype(bool)
+            & (~_coerce_bool_series(df["is_train_warmup"]))
+            & _coerce_bool_series(df["has_features_a"])
+            & _coerce_bool_series(df["has_features_b"])
+            & _coerce_bool_series(df["has_features_c"])
         )
         df = df.loc[mask].copy()
     else:
         mask = (
-            df["has_valid_target"].fillna(False).astype(bool)
+            _coerce_bool_series(df["has_valid_target"])
             & df["split"].isin(["train", "validation", "test"])
-            & (~df["is_train_warmup"].fillna(False).astype(bool))
+            & (~_coerce_bool_series(df["is_train_warmup"]))
         )
         df = df.loc[mask].copy()
 
@@ -405,7 +421,7 @@ def train_rq2_models_from_features(
     train_df = df.loc[df["split"] == "train"].copy()
     val_df = df.loc[df["split"] == "validation"].copy()
     test_df = df.loc[df["split"] == "test"].copy()
-    if len(train_df) == 0 or len(test_df) == 0:
+    if len(train_df) == 0 or len(val_df) == 0 or len(test_df) == 0:
         raise ValueError(
             f"Insufficient modeling rows after cohort filter (train={len(train_df)}, val={len(val_df)}, test={len(test_df)})"
         )
@@ -489,7 +505,12 @@ def train_rq2_models_from_features(
                 "ridge",
                 fset,
                 rm.predict(eval_eval_df),
-                {"params": {"alpha": rm.best_alpha, "target_transform": target_transform}},
+                {
+                    "selection_split": "validation",
+                    "selection_rows": int(len(val_df)),
+                    "selection_mae_ms": rm.best_val_mae,
+                    "params": {"alpha": rm.best_alpha, "target_transform": target_transform},
+                },
             )
 
     # 3. Global LightGBM across configured feature sets with identical HPO trial budget
@@ -532,10 +553,22 @@ def train_rq2_models_from_features(
 
     pred_path = out_root / "predictions.parquet"
     if pred_frames:
-        flag_names = ["has_valid_target", "is_train_warmup", "has_features_a", "has_features_b", "has_features_c"]
+        flag_names = [
+            col
+            for col in _QUALITY_FLAG_COLS
+            if col != "is_unseen_in_train_graph" or col in eval_eval_df.columns
+        ]
         quality_flags = pa.StructArray.from_arrays(
-            [pa.array(eval_eval_df.get(name), type=pa.bool_()) if name in eval_eval_df
-             else pa.nulls(len(eval_eval_df), type=pa.bool_()) for name in flag_names],
+            [
+                pa.array(
+                    _coerce_bool_series(eval_eval_df[col]),
+                    type=pa.bool_(),
+                    from_pandas=True,
+                )
+                if col in eval_eval_df.columns
+                else pa.nulls(len(eval_eval_df), type=pa.bool_())
+                for col in flag_names
+            ],
             names=flag_names,
         )
         batches = []

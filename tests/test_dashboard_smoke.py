@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import ast
+import base64
 import json
 from pathlib import Path
 import py_compile
 from shutil import copyfile
+import warnings
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from ie212.dashboard_data import load_dashboard_bundle, resolve_artifacts_root
+from ie212.dashboard_data import load_dashboard_bundle, load_predictions_preview, resolve_artifacts_root
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -133,3 +135,76 @@ def test_rq1_tab_measured_scopes_and_small_rankings(tmp_path: Path, monkeypatch)
     app.tabs[1].text_input[0].set_value("absent").run()
     assert not app.exception
     assert any("No services match" in item.value for item in app.tabs[1].caption)
+
+
+def test_dashboard_predictions_test_only_fallback_expander_and_zero_deprecation_warnings(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    AppTest = pytest.importorskip("streamlit.testing.v1").AppTest
+    monkeypatch.chdir(tmp_path)
+
+    models_dir = tmp_path / "artifacts" / "full12h" / "models"
+    graphs_dir = tmp_path / "artifacts" / "full12h" / "graphs"
+    tables_dir = tmp_path / "reports" / "tables"
+    figures_dir = tmp_path / "reports" / "figures"
+    models_dir.mkdir(parents=True)
+    graphs_dir.mkdir(parents=True)
+    tables_dir.mkdir(parents=True)
+    figures_dir.mkdir(parents=True)
+
+    # Write ONLY predictions_test_only.parquet (no predictions.parquet)
+    pq.write_table(
+        pa.table(
+            {
+                "service_id": ["orders", "orders"],
+                "target_minute": [600_000, 660_000],
+                "split": ["test", "test"],
+                "model_name": ["lightgbm", "lightgbm"],
+                "feature_set": ["C", "C"],
+                "y_true": [12.0, 14.0],
+                "y_pred": [11.5, 13.8],
+            }
+        ),
+        models_dir / "predictions_test_only.parquet",
+    )
+    svcs, df_prev = load_predictions_preview(models_dir)
+    assert svcs == ["orders"]
+    assert len(df_prev) == 2
+
+    (graphs_dir / "rq1_summary.json").write_text(
+        json.dumps({"scope_note": "full_12h_production"}), encoding="utf-8"
+    )
+    for name in ("rq1_bronze_trace_profile", "rq1_observed_dependencies", "t36_degree_t10_0_600000ms"):
+        copyfile(REPO_ROOT / "reports" / "tables" / f"{name}.csv", tables_dir / f"{name}.csv")
+    (tables_dir / "rq1_centrality_tier_telemetry.csv").write_text(
+        "tier,service_count,mean_mcr,mean_rt_ms\ntop_10pct_pagerank,2,100.0,15.0\n",
+        encoding="utf-8",
+    )
+    (tables_dir / "rq2_metrics_summary.csv").write_text(
+        "model_name,feature_set,pooled_mae\nlightgbm,C,1.10\n",
+        encoding="utf-8",
+    )
+    png_1x1 = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+    (figures_dir / "rq1_centrality_vs_latency_load.png").write_bytes(png_1x1)
+    (figures_dir / "rq2_ablation_mae_bar.png").write_bytes(png_1x1)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        app = AppTest.from_file(str(REPO_ROOT / "dashboard" / "app.py")).run(timeout=30)
+
+    assert not app.exception
+    dep_warnings = [
+        str(w.message)
+        for w in caught
+        if issubclass(w.category, DeprecationWarning) or "use_container_width" in str(w.message)
+    ]
+    assert dep_warnings == [], f"Unexpected Streamlit deprecation warnings: {dep_warnings}"
+    assert any("0–10m Dev Sample" in m.value for m in app.tabs[0].markdown)
+    assert any(
+        "Preliminary Bronze & 10-minute Sample Diagnostics" in exp.label
+        for exp in app.tabs[1].expander
+    )
+    assert app.tabs[2].selectbox[0].options == ["orders"]

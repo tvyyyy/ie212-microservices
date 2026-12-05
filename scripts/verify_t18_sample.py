@@ -1,5 +1,7 @@
 """After verify_t13_sample.py, check every directed Gold edge against Silver."""
 
+from __future__ import annotations
+
 import argparse
 from collections import Counter
 from collections.abc import Sequence
@@ -10,19 +12,33 @@ import pyarrow.parquet as pq
 
 from ie212.gold.sql_pipeline import run_gold_sql_pipeline
 
+DEFAULT_WORK_DIR = Path("artifacts/t13_replay")
+DEFAULT_REPORT = Path("reports/data_quality/t18_edge_sample.json")
+
+
+def _describe_silver_source(work_dir: Path, silver_dir: Path) -> str:
+    if not silver_dir.is_absolute():
+        return silver_dir.as_posix()
+    try:
+        return silver_dir.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        return f"{work_dir.name}/{silver_dir.name}"
+
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Verify directed Gold edge weights against Silver T13 replay.")
+    parser = argparse.ArgumentParser(
+        description="Verify directed Gold edge weights against Silver T13 replay."
+    )
     parser.add_argument(
         "--work-dir",
         type=Path,
-        default=Path("artifacts/t13_replay"),
+        default=DEFAULT_WORK_DIR,
         help="Replay directory produced by verify_t13_sample.py.",
     )
     parser.add_argument(
         "--report",
         type=Path,
-        default=Path("reports/data_quality/t18_edge_sample.json"),
+        default=DEFAULT_REPORT,
         help="Output JSON report path.",
     )
     return parser
@@ -36,7 +52,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     paths = sorted((silver / "calls_canonical").rglob("*.parquet"))
     if not paths:
         raise FileNotFoundError("Run scripts/verify_t13_sample.py first")
-    expected = Counter()
+    expected: Counter[tuple[str, str, str]] = Counter()
     excluded = 0
     for path in paths:
         calls = pq.ParquetFile(path).read(columns=["um", "dm", "rpctype"])
@@ -45,8 +61,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 excluded += 1
             else:
                 expected[caller, callee, protocol] += 1
-    run_gold_sql_pipeline(silver_dir=silver, bronze_dir=None, output_dir=gold,
-                          features_cfg={}, memory_limit="384MB", threads=1)
+    run_gold_sql_pipeline(
+        silver_dir=silver,
+        bronze_dir=None,
+        output_dir=gold,
+        features_cfg={},
+        memory_limit="384MB",
+        threads=1,
+    )
     edges = pq.read_table(gold / "service_edges.parquet").to_pylist()
     actual = {}
     for row in edges:
@@ -59,8 +81,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         actual[key] = row["observed_call_count"]
     if actual != expected or not actual:
         raise ValueError("Directed edge keys or weights differ from Silver")
+
+    input_cohort = (
+        "reports/data_quality/t13_trace_sample.json"
+        if root == DEFAULT_WORK_DIR
+        else _describe_silver_source(root, silver)
+    )
     report = {
-        "input_cohort": "reports/data_quality/t13_trace_sample.json",
+        "input_cohort": input_cohort,
         "verified_directed_protocol_edges": len(actual),
         "known_endpoint_calls": sum(expected.values()),
         "excluded_missing_endpoint_calls": excluded,

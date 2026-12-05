@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable, Mapping, Sequence
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 from typing import Any
 
 import duckdb
@@ -232,6 +235,26 @@ def _resolve_parquet_files(candidates: Sequence[Path]) -> list[str]:
     return []
 
 
+def _create_duckdb_temp_dir(fallback_dir: Path | None = None) -> Path:
+    env_raw = (os.environ.get("TMPDIR") or os.environ.get("SPARK_LOCAL_DIRS") or "").strip()
+    if env_raw:
+        first_env = env_raw.split(",")[0].strip()
+        if first_env:
+            try:
+                base = Path(first_env)
+                base.mkdir(parents=True, exist_ok=True)
+                return Path(tempfile.mkdtemp(prefix="ie212_duckdb_", dir=str(base)))
+            except OSError:
+                pass
+    if fallback_dir is not None:
+        try:
+            fallback_dir.mkdir(parents=True, exist_ok=True)
+            return Path(tempfile.mkdtemp(prefix=".duckdb_tmp_", dir=str(fallback_dir)))
+        except OSError:
+            pass
+    return Path(tempfile.mkdtemp(prefix="ie212_duckdb_"))
+
+
 def _collect_silver_metric_context(
     output_dir: Path,
     bronze_root: Path | None,
@@ -256,11 +279,14 @@ def _collect_silver_metric_context(
     parquet_files = _resolve_parquet_files(candidates)
     if parquet_files:
         lit = "[" + ", ".join("'" + p.replace("'", "''") + "'" for p in parquet_files) + "]"
+        duck_tmp = _create_duckdb_temp_dir(output_dir)
         con = duckdb.connect(":memory:")
         try:
             safe_limit = str(memory_limit or "2GB").replace("'", "")
+            safe_tmp = duck_tmp.resolve().as_posix().replace("'", "''")
             con.execute(f"SET memory_limit = '{safe_limit}'")
             con.execute("SET threads = 2")
+            con.execute(f"SET temp_directory = '{safe_tmp}'")
             rows = con.execute(
                 f"""
                 SELECT DISTINCT TRIM(CAST(msname AS VARCHAR))
@@ -271,7 +297,10 @@ def _collect_silver_metric_context(
             ).fetchall()
             metric_services = {str(r[0]) for r in rows if r and r[0] is not None}
         finally:
-            con.close()
+            try:
+                con.close()
+            finally:
+                shutil.rmtree(duck_tmp, ignore_errors=True)
 
     call_svcs = {
         str(s).strip()

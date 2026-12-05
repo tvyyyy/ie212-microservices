@@ -14,6 +14,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Mapping, Sequence
@@ -215,50 +216,60 @@ def _run_isolated_worker_cell(
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{src_path}{os.pathsep}{existing_pp}" if existing_pp else src_path
 
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
-    peak_rss_mb = sample_process_tree_rss_mb(proc.pid)
-    rss_cap_mb = (
-        float(memory_limit_gb) * 1024.0 * 1.15
-        if engine == "pandas" and int(memory_limit_gb) >= 1
-        else None
-    )
-    oom_killed = False
-    stop_evt = threading.Event()
+    worker_tmp_base = (os.environ.get("TMPDIR") or os.environ.get("SPARK_LOCAL_DIRS") or "").strip()
+    first_worker_base = worker_tmp_base.split(",")[0].strip() if worker_tmp_base else ""
+    cell_tmp_parent = Path(first_worker_base) if first_worker_base else (inputs_json_path.parent / ".worker_tmp")
+    cell_tmp_parent.mkdir(parents=True, exist_ok=True)
+    cell_tmp_dir = Path(tempfile.mkdtemp(prefix="ie212_cell_", dir=str(cell_tmp_parent)))
+    env["IE212_BENCH_WORKER_TMP"] = str(cell_tmp_dir)
 
-    def _poll_rss() -> None:
-        nonlocal peak_rss_mb, oom_killed
-        while not stop_evt.is_set() and proc.poll() is None:
-            rss = sample_process_tree_rss_mb(proc.pid)
-            if rss > peak_rss_mb:
-                peak_rss_mb = rss
-            if rss_cap_mb is not None and rss > rss_cap_mb:
-                oom_killed = True
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                break
-            stop_evt.wait(0.025)
-
-    poller = threading.Thread(target=_poll_rss, daemon=True)
-    poller.start()
-
-    timed_out = False
     try:
-        stdout, stderr = proc.communicate(timeout=max(5, int(timeout_seconds)))
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        proc.kill()
-        stdout, stderr = proc.communicate()
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        peak_rss_mb = sample_process_tree_rss_mb(proc.pid)
+        rss_cap_mb = (
+            float(memory_limit_gb) * 1024.0 * 1.15
+            if engine == "pandas" and int(memory_limit_gb) >= 1
+            else None
+        )
+        oom_killed = False
+        stop_evt = threading.Event()
+
+        def _poll_rss() -> None:
+            nonlocal peak_rss_mb, oom_killed
+            while not stop_evt.is_set() and proc.poll() is None:
+                rss = sample_process_tree_rss_mb(proc.pid)
+                if rss > peak_rss_mb:
+                    peak_rss_mb = rss
+                if rss_cap_mb is not None and rss > rss_cap_mb:
+                    oom_killed = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    break
+                stop_evt.wait(0.025)
+
+        poller = threading.Thread(target=_poll_rss, daemon=True)
+        poller.start()
+
+        timed_out = False
+        try:
+            stdout, stderr = proc.communicate(timeout=max(5, int(timeout_seconds)))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
+            stdout, stderr = proc.communicate()
+        finally:
+            stop_evt.set()
+            poller.join(timeout=1.0)
     finally:
-        stop_evt.set()
-        poller.join(timeout=1.0)
+        shutil.rmtree(cell_tmp_dir, ignore_errors=True)
 
     base = {
         "mode": mode,
@@ -497,14 +508,16 @@ def run_benchmark_suite(
     fixed_cores = max(1, min(fixed_cores, host_cpus))
 
     subsets_dir = out_root / "_subsets_tmp"
-    subset_inputs = materialize_nested_subsets(
-        inputs,
-        subsets_dir=subsets_dir,
-        fractions=fractions,
-        memory_limit_gb=mem_gb,
-    )
+    if subsets_dir.exists():
+        shutil.rmtree(subsets_dir, ignore_errors=True)
 
     try:
+        subset_inputs = materialize_nested_subsets(
+            inputs,
+            subsets_dir=subsets_dir,
+            fractions=fractions,
+            memory_limit_gb=mem_gb,
+        )
         # Write per-fraction input JSON manifests
         manifest_paths: dict[float, Path] = {}
         for frac, fmap in subset_inputs.items():

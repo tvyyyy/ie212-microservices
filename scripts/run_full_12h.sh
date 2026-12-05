@@ -2,9 +2,13 @@
 set -euo pipefail
 
 # End-to-end 12h production execution orchestrator inside Docker Linux (ie212-spark, OpenJDK 17).
-# Keeps temporary downloads under /spark-tmp (bind-mounted to D: via IE212_DOCKER_DATA_DIR).
+# Keeps temporary downloads and spills under $TMPDIR (/spark-tmp, bind-mounted to D: via IE212_DOCKER_DATA_DIR).
 
-mkdir -p artifacts/full12h
+export TMPDIR="${SPARK_LOCAL_DIRS:-/spark-tmp}"
+if ! mkdir -p "$TMPDIR/bronze_dl" 2>/dev/null; then
+  export TMPDIR="$(pwd)/artifacts/full12h/.tmp"
+fi
+mkdir -p "$TMPDIR/bronze_dl" artifacts/full12h
 
 # 0. Acquire CASPER Shuffled v2021 partitions if not already present locally
 if ! ls data/raw/mscallgraph/partition_id=*.csv.gz >/dev/null 2>&1; then
@@ -15,10 +19,11 @@ fi
 python scripts/run_bronze.py \
   --stream-full-oss \
   --include-local-casper \
-  --download-dir /spark-tmp/bronze_dl \
+  --concurrency 1 \
+  --download-dir "$TMPDIR/bronze_dl" \
   --output-dir artifacts/full12h/bronze
 
-# 2. Silver metrics (PySpark 4.1.4 + Iceberg REST) & Silver calls/traces (DuckDB SQL)
+# 2. Silver metrics (PySpark 4.1.4 + Iceberg REST) & Silver calls/traces (DuckDB/PyArrow)
 python scripts/run_silver.py \
   --mode all \
   --bronze-dir artifacts/full12h/bronze \
@@ -33,6 +38,11 @@ python scripts/run_silver.py \
 python scripts/verify_silver.py \
   --report reports/data_quality/t10_silver_acceptance.json \
   --silver-dir artifacts/full12h/silver
+
+mkdir -p artifacts/full12h/silver
+cp -f reports/data_quality/t10_silver_acceptance.json artifacts/full12h/silver/silver_12h_acceptance.json
+rm -rf "${TMPDIR:?}"/* artifacts/full12h/verify-spill .tmp
+mkdir -p "$TMPDIR"
 
 # 3. Gold out-of-core SQL aggregation (require >= 80% valid container coverage)
 python scripts/run_gold.py \
@@ -83,6 +93,10 @@ python scripts/run_evaluate.py \
   --gate-report-path reports/data_quality/stage_gate_t45b.md \
   --scope-note full_12h_production
 
+python -c "import os, duckdb; from pathlib import Path; con = duckdb.connect(':memory:'); d = os.environ.get('TMPDIR'); con.execute(f\"SET temp_directory='{Path(d).as_posix()}'\") if d else None; con.execute(\"COPY (SELECT service_id, target_minute, split, model_name, feature_set, y_true, y_pred FROM read_parquet('artifacts/full12h/models/predictions.parquet') WHERE split = 'test') TO 'artifacts/full12h/models/predictions_test_only.parquet' (FORMAT PARQUET, COMPRESSION ZSTD)\"); con.close()"
+rm -rf "${TMPDIR:?}"/* .tmp
+mkdir -p "$TMPDIR"
+
 # 9. RQ3 subprocess-isolated benchmarks (DuckDB vs Pandas vs PySpark on OpenJDK 17)
 python scripts/run_benchmark.py \
   --silver-dir artifacts/full12h/silver \
@@ -95,3 +109,5 @@ python scripts/run_benchmark.py \
   --scaling-cores 1 2 4 8 \
   --memory-limit-gb 5 \
   --scope-note full_12h_production
+
+rm -rf "${TMPDIR:?}"/* .tmp

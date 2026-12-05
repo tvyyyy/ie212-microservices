@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 from typing import Any
 
 import duckdb
@@ -243,11 +246,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     memory_limit = str(args.memory_limit or "2GB")
+    base_tmp = (os.environ.get("TMPDIR") or os.environ.get("SPARK_LOCAL_DIRS") or "").strip()
+    if base_tmp and Path(base_tmp.split(os.pathsep)[0]).is_dir():
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ie212_graphs_duckdb_", dir=base_tmp.split(os.pathsep)[0]))
+    else:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ie212_graphs_duckdb_"))
     con = duckdb.connect(":memory:")
     try:
         safe_limit = memory_limit.replace("'", "")
+        safe_tmp = tmp_dir.resolve().as_posix().replace("'", "''")
         con.execute(f"SET memory_limit = '{safe_limit}'")
         con.execute("SET threads = 2")
+        con.execute(f"SET temp_directory = '{safe_tmp}'")
 
         service_edges: list[dict[str, Any]] = []
         if edge_files:
@@ -317,6 +327,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ]
     finally:
         con.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     cent_cfg = _build_centrality_config(stage_cfg, snapshot_name)
     centrality_rows, cent_meta = compute_service_centrality(service_edges, cent_cfg)

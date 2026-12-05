@@ -8,8 +8,11 @@ feature engineering (A/B/C) and forecasting models run.
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
 from typing import Any, Iterable, Mapping
 
 from ie212.gold.splits import TemporalSplitBoundaries
@@ -496,6 +499,26 @@ def run_stage_gate_t45a_audit(
     return result
 
 
+def _create_duckdb_temp_dir(fallback_dir: Path | None = None) -> Path:
+    env_raw = (os.environ.get("TMPDIR") or os.environ.get("SPARK_LOCAL_DIRS") or "").strip()
+    if env_raw:
+        first_env = env_raw.split(",")[0].strip()
+        if first_env:
+            try:
+                base = Path(first_env)
+                base.mkdir(parents=True, exist_ok=True)
+                return Path(tempfile.mkdtemp(prefix="ie212_duckdb_", dir=str(base)))
+            except OSError:
+                pass
+    if fallback_dir is not None:
+        try:
+            fallback_dir.mkdir(parents=True, exist_ok=True)
+            return Path(tempfile.mkdtemp(prefix=".duckdb_tmp_", dir=str(fallback_dir)))
+        except OSError:
+            pass
+    return Path(tempfile.mkdtemp(prefix="ie212_duckdb_"))
+
+
 def _resolve_parquet_files(candidates: list[Path]) -> list[str]:
     for cand in candidates:
         if cand.is_file():
@@ -543,11 +566,19 @@ def verify_gold_parquet_dir_sql(
     def _arr_lit(paths: list[str]) -> str:
         return "[" + ", ".join("'" + p.replace("'", "''") + "'" for p in paths) + "]"
 
+    fallback_tmp_parent = (
+        root
+        if root.is_dir()
+        else (Path(report_path).parent if report_path is not None else root.parent)
+    )
+    duck_tmp = _create_duckdb_temp_dir(fallback_tmp_parent)
     con = duckdb.connect(":memory:")
     try:
         safe_limit = str(memory_limit).replace("'", "")
+        safe_tmp = duck_tmp.resolve().as_posix().replace("'", "''")
         con.execute(f"SET memory_limit = '{safe_limit}'")
         con.execute("SET threads = 2")
+        con.execute(f"SET temp_directory = '{safe_tmp}'")
 
         counts = {"labels": 0, "service_minute": 0, "canonical_calls": 0, "train_only_calls": 0}
         c1_v: list[str] = []
@@ -745,4 +776,7 @@ def verify_gold_parquet_dir_sql(
             result["report_path"] = str(report_path)
         return result
     finally:
-        con.close()
+        try:
+            con.close()
+        finally:
+            shutil.rmtree(duck_tmp, ignore_errors=True)

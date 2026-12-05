@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import tempfile
 from typing import Any, Iterable, Mapping
 import uuid
 
@@ -530,6 +531,26 @@ def _resolve_compression(requested: str = "zstd", fallback: str = "snappy") -> s
     return "none"
 
 
+def _create_duckdb_temp_dir(fallback_dir: Path | None = None) -> Path:
+    env_raw = (os.environ.get("TMPDIR") or os.environ.get("SPARK_LOCAL_DIRS") or "").strip()
+    if env_raw:
+        first_env = env_raw.split(",")[0].strip()
+        if first_env:
+            try:
+                base = Path(first_env)
+                base.mkdir(parents=True, exist_ok=True)
+                return Path(tempfile.mkdtemp(prefix="ie212_duckdb_", dir=str(base)))
+            except OSError:
+                pass
+    if fallback_dir is not None:
+        try:
+            fallback_dir.mkdir(parents=True, exist_ok=True)
+            return Path(tempfile.mkdtemp(prefix=".duckdb_tmp_", dir=str(fallback_dir)))
+        except OSError:
+            pass
+    return Path(tempfile.mkdtemp(prefix="ie212_duckdb_"))
+
+
 def _atomic_swap_directory(staging_dir: Path, target_dir: Path) -> None:
     target_dir.parent.mkdir(parents=True, exist_ok=True)
     backup_dir: Path | None = None
@@ -643,11 +664,14 @@ def build_trace_stats_from_parquet(
     complete_trace_count = 0
     clean_trace_count = 0
 
+    duck_tmp = _create_duckdb_temp_dir(out_root.parent)
     con = duckdb.connect(":memory:")
     try:
         safe_limit = str(memory_limit).replace("'", "")
+        safe_tmp = duck_tmp.resolve().as_posix().replace("'", "''")
         con.execute(f"SET memory_limit = '{safe_limit}'")
         con.execute("SET threads = 2")
+        con.execute(f"SET temp_directory = '{safe_tmp}'")
 
         for part_key, call_files, trace_files in partitions:
             c_list = [f.as_posix() for f in call_files]
@@ -778,9 +802,12 @@ def build_trace_stats_from_parquet(
             shutil.rmtree(staging_root, ignore_errors=True)
         raise
     finally:
-        con.close()
-        if staging_root.exists():
-            shutil.rmtree(staging_root, ignore_errors=True)
+        try:
+            con.close()
+        finally:
+            shutil.rmtree(duck_tmp, ignore_errors=True)
+            if staging_root.exists():
+                shutil.rmtree(staging_root, ignore_errors=True)
 
     return {
         "status": "completed",

@@ -14,7 +14,10 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import math
+import os
 from pathlib import Path
+import shutil
+import tempfile
 from typing import Any, Iterable, Mapping, Sequence
 
 import duckdb
@@ -23,6 +26,29 @@ from scipy import optimize, stats
 
 _STATEFUL_RPCTYPES: frozenset[str] = frozenset({"db", "mc"})
 _SENTINELS_SQL = "('', '(?)', 'NAN', 'NULL', 'null', 'None')"
+
+
+def _create_duckdb_temp_dir() -> Path:
+    base = (os.environ.get("TMPDIR") or os.environ.get("SPARK_LOCAL_DIRS") or "").strip()
+    if base:
+        first_base = Path(base.split(os.pathsep)[0])
+        if first_base.is_dir():
+            return Path(tempfile.mkdtemp(prefix="ie212_duckdb_", dir=str(first_base)))
+    return Path(tempfile.mkdtemp(prefix="ie212_duckdb_"))
+
+
+def _configure_duckdb_connection(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    memory_limit: str,
+    threads: int,
+    temp_dir: Path,
+) -> None:
+    safe_limit = str(memory_limit).replace("'", "")
+    safe_tmp = temp_dir.resolve().as_posix().replace("'", "''")
+    con.execute(f"SET memory_limit = '{safe_limit}'")
+    con.execute(f"SET threads = {max(1, int(threads))}")
+    con.execute(f"SET temp_directory = '{safe_tmp}'")
 
 
 def compute_degree_distribution(
@@ -494,11 +520,12 @@ def compute_luo_fig4_four_curve_degrees_sql(
     def _arr_lit(paths: Sequence[str]) -> str:
         return "[" + ", ".join("'" + s.replace("'", "''") + "'" for s in paths) + "]"
 
+    tmp_dir = _create_duckdb_temp_dir()
     con = duckdb.connect(":memory:")
     try:
-        safe_limit = str(memory_limit).replace("'", "")
-        con.execute(f"SET memory_limit = '{safe_limit}'")
-        con.execute(f"SET threads = {max(1, int(threads))}")
+        _configure_duckdb_connection(
+            con, memory_limit=memory_limit, threads=threads, temp_dir=tmp_dir
+        )
 
         per_trace_in: list[int] = []
         per_trace_out: list[int] = []
@@ -642,6 +669,7 @@ def compute_luo_fig4_four_curve_degrees_sql(
         }
     finally:
         con.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def compute_rq1_sensitivity_suite(
@@ -690,35 +718,53 @@ def compute_rq1_sensitivity_suite(
     trace_cohorts: list[dict[str, Any]] = []
     partition_convergence: dict[str, Any] = {
         "available": False,
-        "reason": "No partition_id column or fewer than 2 distinct partitions.",
+        "reason": "No partition_id/source_file_stem column or fewer than 2 distinct partitions.",
         "steps": [],
     }
 
     ts_files = [Path(p).resolve().as_posix() for p in trace_stats_paths if Path(p).is_file()]
     if ts_files:
         arr_lit = "[" + ", ".join("'" + s.replace("'", "''") + "'" for s in ts_files) + "]"
+        tmp_dir = _create_duckdb_temp_dir()
         con = duckdb.connect(":memory:")
         try:
-            safe_limit = str(memory_limit).replace("'", "")
-            con.execute(f"SET memory_limit = '{safe_limit}'")
-            con.execute("SET threads = 2")
+            _configure_duckdb_connection(
+                con, memory_limit=memory_limit, threads=2, temp_dir=tmp_dir
+            )
             con.execute(
                 f"CREATE TEMP VIEW v_ts AS SELECT * FROM read_parquet({arr_lit}, union_by_name=true)"
             )
             tcols = {r[0] for r in con.execute("DESCRIBE v_ts").fetchall()}
             size_col = "unique_service_count" if "unique_service_count" in tcols else "call_count"
+            has_struct_complete = "is_structurally_complete" in tcols
+            has_clean_trace = "is_clean_trace" in tcols
             has_root = "has_root_rpc" in tcols
             has_orphan = "orphan_call_count" in tcols
             has_conn = "is_topology_connected" in tcols
 
-            cohort_defs = [("all_traces", "TRUE")]
+            cohort_defs: list[tuple[str, str]] = [("all_traces", "TRUE")]
             if has_conn:
-                cohort_defs.append(("topology_connected", "COALESCE(is_topology_connected, FALSE)"))
-            if has_root and has_orphan:
-                comp_cond = "COALESCE(has_root_rpc, FALSE) AND COALESCE(orphan_call_count, 0) = 0"
+                cohort_defs.append(
+                    ("topology_connected", "COALESCE(CAST(is_topology_connected AS BOOLEAN), FALSE)")
+                )
+            if has_struct_complete:
+                cohort_defs.append(
+                    ("structurally_complete", "COALESCE(CAST(is_structurally_complete AS BOOLEAN), FALSE)")
+                )
+            elif has_root and has_orphan:
+                comp_cond = "COALESCE(CAST(has_root_rpc AS BOOLEAN), FALSE) AND COALESCE(orphan_call_count, 0) = 0"
                 if has_conn:
-                    comp_cond += " AND COALESCE(is_topology_connected, FALSE)"
+                    comp_cond += " AND COALESCE(CAST(is_topology_connected AS BOOLEAN), FALSE)"
                 cohort_defs.append(("structurally_complete", comp_cond))
+            elif "root_count" in tcols and "missing_parent_count" in tcols:
+                cohort_defs.append(
+                    (
+                        "structurally_complete",
+                        "COALESCE(root_count, 0) = 1 AND COALESCE(missing_parent_count, 0) = 0",
+                    )
+                )
+            if has_clean_trace:
+                cohort_defs.append(("clean_traces", "COALESCE(CAST(is_clean_trace AS BOOLEAN), FALSE)"))
 
             for cname, where_sql in cohort_defs:
                 row = con.execute(
@@ -746,11 +792,16 @@ def compute_rq1_sensitivity_suite(
                     }
                 )
 
-            if "partition_id" in tcols:
+            part_col = (
+                "partition_id"
+                if "partition_id" in tcols
+                else ("source_file_stem" if "source_file_stem" in tcols else None)
+            )
+            if part_col is not None:
                 parts = [
                     r[0]
                     for r in con.execute(
-                        "SELECT DISTINCT partition_id FROM v_ts WHERE partition_id IS NOT NULL ORDER BY 1"
+                        f"SELECT DISTINCT {part_col} FROM v_ts WHERE {part_col} IS NOT NULL ORDER BY 1"
                     ).fetchall()
                 ]
                 if len(parts) >= 2:
@@ -766,7 +817,7 @@ def compute_rq1_sensitivity_suite(
                                 AVG(CAST({size_col} AS DOUBLE)) AS s_mean,
                                 AVG(CAST(max_depth AS DOUBLE)) AS d_mean
                             FROM v_ts
-                            WHERE CAST(partition_id AS VARCHAR) IN ({plist})
+                            WHERE CAST({part_col} AS VARCHAR) IN ({plist})
                               AND {size_col} >= 1 AND max_depth >= 1
                             """
                         ).fetchone()
@@ -781,22 +832,40 @@ def compute_rq1_sensitivity_suite(
                         )
                     partition_convergence = {
                         "available": True,
+                        "partition_column": part_col,
                         "total_partitions": len(parts),
                         "steps": steps,
                     }
         finally:
             con.close()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
     elif trace_stats:
-        for cname, pred in (
-            ("all_traces", lambda r: True),
-            ("topology_connected", lambda r: bool(r.get("is_topology_connected", True))),
-            (
-                "structurally_complete",
-                lambda r: bool(r.get("has_root_rpc", False))
-                and int(r.get("orphan_call_count", 0) or 0) == 0
-                and bool(r.get("is_topology_connected", True)),
-            ),
+        sample_keys = {k for r in trace_stats for k in r.keys()}
+        mem_cohorts: list[tuple[str, Any]] = [("all_traces", lambda r: True)]
+        if "is_topology_connected" in sample_keys or (
+            "is_structurally_complete" not in sample_keys and "is_clean_trace" not in sample_keys
         ):
+            mem_cohorts.append(
+                ("topology_connected", lambda r: bool(r.get("is_topology_connected", True)))
+            )
+        if "is_structurally_complete" in sample_keys:
+            mem_cohorts.append(
+                ("structurally_complete", lambda r: bool(r.get("is_structurally_complete", False)))
+            )
+        else:
+            mem_cohorts.append(
+                (
+                    "structurally_complete",
+                    lambda r: bool(r.get("has_root_rpc", False))
+                    and int(r.get("orphan_call_count", 0) or 0) == 0
+                    and bool(r.get("is_topology_connected", True)),
+                )
+            )
+        if "is_clean_trace" in sample_keys:
+            mem_cohorts.append(
+                ("clean_traces", lambda r: bool(r.get("is_clean_trace", False)))
+            )
+        for cname, pred in mem_cohorts:
             sub = [r for r in trace_stats if pred(r)]
             sizes = [
                 float(r.get("unique_service_count") or r.get("call_count") or 0)
@@ -873,11 +942,12 @@ def compute_centrality_telemetry_association_sql(
         }
 
     arr_lit = "[" + ", ".join("'" + s.replace("'", "''") + "'" for s in sm_files) + "]"
+    tmp_dir = _create_duckdb_temp_dir()
     con = duckdb.connect(":memory:")
     try:
-        safe_limit = str(memory_limit).replace("'", "")
-        con.execute(f"SET memory_limit = '{safe_limit}'")
-        con.execute(f"SET threads = {max(1, int(threads))}")
+        _configure_duckdb_connection(
+            con, memory_limit=memory_limit, threads=threads, temp_dir=tmp_dir
+        )
         con.execute(f"CREATE TEMP VIEW v_sm_t36 AS SELECT * FROM read_parquet({arr_lit}, union_by_name=true)")
         sm_cols = {r[0] for r in con.execute("DESCRIBE v_sm_t36").fetchall()}
 
@@ -916,6 +986,7 @@ def compute_centrality_telemetry_association_sql(
         ).fetchall()
     finally:
         con.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     matched: list[dict[str, Any]] = []
     for r in telem_rows:

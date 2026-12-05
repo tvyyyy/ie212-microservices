@@ -144,50 +144,50 @@ def render_diagram(output_path: str | Path) -> Path:
         0.26,
         0.15,
         "3. Bronze Layer (T09)",
-        "Streaming Ingestion (Seed 1217)\nDeterministic Row Offset Pointers\nQuarantine & Cadence Audit Logs",
+        "Streaming Archive Ingestion (Seed 1217)\nDeterministic Row Offset Pointers\nHive-Partitioned ZSTD Parquet + Manifest",
         facecolor="#8D6E63",
         edgecolor="#5D4037",
     )
     _arrow(ax, (0.31, 0.805), (0.36, 0.805))
     _arrow(ax, (0.64, 0.805), (0.69, 0.805))
 
-    # Row 2: Silver -> Gold -> Stage Gate T45a (y = 0.48..0.64)
+    # Row 2: Silver -> Gold -> Stage Gate T45a (y = 0.47..0.645)
     _draw_box(
         ax,
         0.04,
-        0.48,
-        0.28,
-        0.16,
-        "4. Silver Standardization",
-        "PySpark 4.1.4: Node/MSResource/MSRTQps\nDuckDB SQL: RPC/MQ Pairing & Traces\nHTTP Anomaly & Negative MQ Isolation",
+        0.47,
+        0.29,
+        0.175,
+        "4. Silver Layer",
+        "8 Silver Telemetry Tables in Iceberg REST\n+ ZSTD Parquet Snapshots\n30s->60s Window Alignment & RPC Pairing\nQuarantine & Cadence Audit + HTTP/MQ Flags",
         facecolor="#1565C0",
         edgecolor="#0D47A1",
     )
     _draw_box(
         ax,
         0.38,
-        0.48,
-        0.28,
-        0.16,
-        "5. Gold Out-of-Core SQL",
-        "30s->60s Window Alignment (Factor 1.0)\nMCR-Weighted RT Labels & Strict t+1m\nHost Co-location Contention & Edges",
+        0.47,
+        0.29,
+        0.175,
+        "5. Gold Layer",
+        "Out-of-Core DuckDB SQL Aggregations\nFactor 1.0 Service-Minute Grid\nMCR-Weighted RT Labels & Strict t+1m\nHost Co-location Contention & Edges",
         facecolor="#C85A17",
         edgecolor="#8E3D0B",
     )
     _draw_box(
         ax,
         0.72,
-        0.48,
+        0.47,
         0.24,
-        0.16,
+        0.175,
         "6. Stage Gate T45a",
         "Zero-Imputation Guard\nNo LEAD Across Time Gaps\nNo Issue #119 Subtraction",
         facecolor="#AD1457",
         edgecolor="#880E4F",
     )
-    _arrow(ax, (0.83, 0.72), (0.18, 0.65), color="#5D4037")
-    _arrow(ax, (0.33, 0.56), (0.37, 0.56))
-    _arrow(ax, (0.67, 0.56), (0.71, 0.56))
+    _arrow(ax, (0.83, 0.715), (0.185, 0.66), color="#5D4037")
+    _arrow(ax, (0.345, 0.558), (0.365, 0.558))
+    _arrow(ax, (0.685, 0.558), (0.705, 0.558))
 
     # Row 3: RQ1 / RQ2 / RQ3 Research Tracks (y = 0.21..0.39)
     _draw_box(
@@ -223,11 +223,11 @@ def render_diagram(output_path: str | Path) -> Path:
         facecolor="#4A148C",
         edgecolor="#311B92",
     )
-    _arrow(ax, (0.52, 0.47), (0.18, 0.40))
-    _arrow(ax, (0.52, 0.47), (0.50, 0.40))
-    _arrow(ax, (0.20, 0.47), (0.82, 0.40))
+    _arrow(ax, (0.525, 0.455), (0.18, 0.406))
+    _arrow(ax, (0.525, 0.455), (0.50, 0.406))
+    _arrow(ax, (0.185, 0.455), (0.82, 0.406))
 
-    # Row 4: Reporting & Interactive Dashboard (y = 0.04..0.13)
+    # Row 4: Reporting & Interactive Dashboard (y = 0.04..0.14)
     _draw_box(
         ax,
         0.14,
@@ -235,7 +235,7 @@ def render_diagram(output_path: str | Path) -> Path:
         0.72,
         0.10,
         "7. Reproducible Outputs & Decision Artifacts",
-        "CSV & XeLaTeX Academic Report (docs/main.tex)   |   300 DPI Publication Figures   |   4-Tab Streamlit Dashboard",
+        "CSV & XeLaTeX Academic Report (docs/main.tex)   |   Publication Figures & TeX Tables   |   4-Tab Streamlit Dashboard",
         facecolor="#263238",
         edgecolor="#102027",
     )
