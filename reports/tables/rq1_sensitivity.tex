@@ -1,0 +1,16 @@
+% RQ1 sensitivity analysis (full_12h_production)
+\begin{tabular}{llrrll}
+\hline
+Dimension & Variant & Primary Count & Secondary Count & Mean Metric & Tail / Notes \\
+\hline
+Topology & full\_graph & 12647 & 34864 & 5.5107 & Top-5\%=0.9275 \\
+Topology & stateless\_only & 3177 & 11397 & 7.1640 & Top-5\%=0.9096 \\
+Trace cohort & all\_traces & 2079687 & -- & 11.6875 & Depth=6.8027 \\
+Trace cohort & structurally\_complete & 279747 & -- & 6.7066 & Depth=4.6346 \\
+Trace cohort & clean\_traces & 0 & -- & 0.0000 & Depth=0.0000 \\
+Partition conv. & partitions\_25pct & 520566 & 50 & 11.6873 & Depth=6.7968 (50/200 parts) \\
+Partition conv. & partitions\_50pct & 1040551 & 100 & 11.6924 & Depth=6.8048 (100/200 parts) \\
+Partition conv. & partitions\_75pct & 1560559 & 150 & 11.6882 & Depth=6.8032 (150/200 parts) \\
+Partition conv. & partitions\_100pct & 2079687 & 200 & 11.6875 & Depth=6.8027 (200/200 parts) \\
+\hline
+\end{tabular}

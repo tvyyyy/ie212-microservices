@@ -1,0 +1,14 @@
+% Scope: full_12h_production (do not equate short/synthetic window with 7-day Luo et al. 2021)
+\begin{tabular}{llll}
+\hline
+Metric & IE212 Observed & Luo et al. (2021) & Scope / Notes \\
+\hline
+Call-graph size distribution (Burr XII c) & 3.9388 & 5.95 & Best AIC=burr12; full\_12h\_production \\
+Call-graph size distribution (Burr XII lambda) & 3.7908 & 4.46 & 99th pct cutoff=72 \\
+Call-graph size distribution (Burr XII k) & 0.2782 & 0.17 & Discrete integer-grid MLE \\
+Call-graph depth mean & 6.8027 & 4.27 & n\_traces=2079687; full\_12h\_production \\
+Call-graph depth std & 3.1614 & 3.25 & Different window/cohort from 7-day Luo paper \\
+Top 5\% service call share (load inequality) & 0.9275 & 0.95 & Gini=0.9690; full\_12h\_production \\
+Communication breakdown (Fig. 8b) & http (depth=1)=100.00\%; IP(S2D)=2.14\%; http\_depth\_ge\_2=8.99\%; IP(S2M)=61.87\%; MQ=1.74\%; RPC=25.17\%; IP(S^2)=0.08\% & RPC/MQ/IP(S2D)/IP(S2M)/IP(S^2) & full\_12h\_production \\
+\hline
+\end{tabular}

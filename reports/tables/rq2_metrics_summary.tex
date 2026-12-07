@@ -1,0 +1,21 @@
+% RQ2 latency forecasting summary (full_12h_production)
+\begin{tabular}{llrrrrr}
+\hline
+Model & Feature Set & Pooled MAE & Pooled RMSE & Macro MAE & Spike MAE & sMAPE (\%) \\
+\hline
+lightgbm & A & 4.3230 & 28.9117 & 4.6464 & 11.1014 & 9.08 \\
+lightgbm & A\_id & 4.4742 & 29.4272 & 4.7806 & 12.0366 & 9.50 \\
+lightgbm & B & 4.4932 & 28.7308 & 4.8019 & 12.2378 & 9.61 \\
+lightgbm & B\_dynamic & 4.5102 & 29.5889 & 4.8177 & 12.3872 & 9.56 \\
+lightgbm & C & 4.4605 & 28.4982 & 4.7744 & 12.1200 & 9.68 \\
+moving\_average\_15m & baseline & 4.3709 & 26.2129 & 4.8707 & 10.1607 & 10.15 \\
+moving\_average\_30m & baseline & 4.5276 & 27.4821 & 5.2688 & 10.6504 & 10.72 \\
+moving\_average\_5m & baseline & 4.3473 & 28.1417 & 4.7697 & 9.6982 & 9.70 \\
+persistence & baseline & 4.9450 & 31.1105 & 5.2954 & 9.6060 & 10.39 \\
+ridge & A & 5910.4238 & 263237.9172 & 6229.0969 & 732.5803 & 74.60 \\
+ridge & A\_id & 64926.9324 & 2953402.5792 & 64061.5131 & 3905.6659 & 74.45 \\
+ridge & B & 45476.7388 & 2032409.1834 & 44870.6246 & 2867.3535 & 73.82 \\
+ridge & B\_dynamic & 37396.0568 & 1630848.6994 & 36897.6828 & 2569.3648 & 72.86 \\
+ridge & C & 29843.5171 & 1305665.1181 & 29445.8306 & 2109.9481 & 73.73 \\
+\hline
+\end{tabular}

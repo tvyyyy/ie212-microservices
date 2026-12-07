@@ -1,0 +1,43 @@
+% RQ3 engine comparison summary (full_12h_production)
+\begin{tabular}{llrrrrrll}
+\hline
+Engine & Workload & Fraction & Cores & $t_{\text{init}}$ (s) & $t_{\text{exec}}$ (s) & Peak RSS (MB) & Spill & Status \\
+\hline
+spark & aggregate\_metrics & 0.10 & 4 & 12.905 & 117.064 & 3690.7 & NA & ok \\
+duckdb & aggregate\_metrics & 0.10 & 4 & 0.105 & 14.446 & 3615.5 & NA & ok \\
+pandas & aggregate\_metrics & 0.10 & 1 & -- & -- & 5895.4 & NA & oom \\
+spark & join\_metrics\_resources\_host & 0.10 & 4 & 11.682 & 136.782 & 3511.9 & NA & ok \\
+duckdb & join\_metrics\_resources\_host & 0.10 & 4 & 0.118 & 18.536 & 3754.2 & NA & ok \\
+pandas & join\_metrics\_resources\_host & 0.10 & 1 & -- & -- & 5916.2 & NA & oom \\
+spark & aggregate\_edges & 0.10 & 4 & 11.674 & 6.461 & 1445.0 & NA & ok \\
+duckdb & aggregate\_edges & 0.10 & 4 & 0.186 & 1.732 & 246.4 & NA & ok \\
+pandas & aggregate\_edges & 0.10 & 1 & -- & -- & 5904.4 & NA & oom \\
+spark & aggregate\_metrics & 0.25 & 4 & 12.324 & 293.043 & 3753.6 & NA & ok \\
+duckdb & aggregate\_metrics & 0.25 & 4 & -- & -- & 5072.4 & NA & oom\_or\_failed \\
+pandas & aggregate\_metrics & 0.25 & 1 & -- & -- & 5930.4 & NA & oom \\
+spark & join\_metrics\_resources\_host & 0.25 & 4 & -- & -- & 2775.9 & NA & timeout \\
+duckdb & join\_metrics\_resources\_host & 0.25 & 4 & -- & -- & 4783.8 & NA & oom\_or\_failed \\
+pandas & join\_metrics\_resources\_host & 0.25 & 1 & -- & -- & 5889.3 & NA & oom \\
+spark & aggregate\_edges & 0.25 & 4 & 18.855 & 17.049 & 1653.1 & NA & ok \\
+duckdb & aggregate\_edges & 0.25 & 4 & -- & -- & 262.9 & NA & oom\_or\_failed \\
+pandas & aggregate\_edges & 0.25 & 1 & -- & -- & 5888.5 & NA & oom \\
+spark & aggregate\_metrics & 0.50 & 4 & -- & -- & 3707.6 & NA & timeout \\
+duckdb & aggregate\_metrics & 0.50 & 4 & -- & -- & 5133.3 & NA & oom\_or\_failed \\
+pandas & aggregate\_metrics & 0.50 & 1 & -- & -- & 5912.2 & NA & oom \\
+spark & join\_metrics\_resources\_host & 0.50 & 4 & -- & -- & 3117.0 & NA & timeout \\
+duckdb & join\_metrics\_resources\_host & 0.50 & 4 & 0.403 & 266.759 & 4931.9 & NA & ok \\
+pandas & join\_metrics\_resources\_host & 0.50 & 1 & -- & -- & 5923.5 & NA & oom \\
+spark & aggregate\_edges & 0.50 & 4 & 13.179 & 17.395 & 1853.7 & NA & ok \\
+duckdb & aggregate\_edges & 0.50 & 4 & -- & -- & 287.6 & NA & oom\_or\_failed \\
+pandas & aggregate\_edges & 0.50 & 1 & -- & -- & 5889.6 & NA & oom \\
+spark & aggregate\_metrics & 1.00 & 4 & -- & -- & 4772.0 & NA & timeout \\
+duckdb & aggregate\_metrics & 1.00 & 4 & -- & -- & 5219.3 & NA & timeout \\
+pandas & aggregate\_metrics & 1.00 & 1 & -- & -- & 5912.2 & NA & oom \\
+spark & join\_metrics\_resources\_host & 1.00 & 4 & -- & -- & 2484.7 & NA & timeout \\
+duckdb & join\_metrics\_resources\_host & 1.00 & 4 & -- & -- & 4985.8 & NA & timeout \\
+pandas & join\_metrics\_resources\_host & 1.00 & 1 & -- & -- & 5892.0 & NA & oom \\
+spark & aggregate\_edges & 1.00 & 4 & 22.768 & 50.158 & 1682.0 & NA & ok \\
+duckdb & aggregate\_edges & 1.00 & 4 & 0.333 & 25.713 & 336.3 & NA & ok \\
+pandas & aggregate\_edges & 1.00 & 1 & -- & -- & 5889.6 & NA & oom \\
+\hline
+\end{tabular}

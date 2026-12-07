@@ -1,0 +1,5 @@
+model,n_params,log_likelihood,aic,discrete_ks,converged,params,scope_note
+burr12,3,-6507729.357866,13015464.715731,0.025529,True,c=3.9388; k=0.2782; lambda=3.7908,full_12h_production
+lognormal,2,-6585365.669089,13170735.338177,0.083911,True,sigma=0.7931; scale=7.5938,full_12h_production
+exponential,1,-6912044.389624,13824090.779247,0.159074,True,scale=10.6643,full_12h_production
+discrete_powerlaw,1,-7407202.295172,14814406.590343,0.219187,True,alpha=0.9205,full_12h_production
