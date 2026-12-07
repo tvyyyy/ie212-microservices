@@ -53,3 +53,9 @@ The host has nominal 16 GB RAM but only 15.39 GiB physically addressable and 7.4
   - Core Runtime & Test Dependencies: `pandas>=2.2,<3.0`, `pyarrow>=18.0,<27,!=25.0.0`, `pyyaml==6.0.4`, `boto3==1.44.11`, `pytest==9.2.0`.
 
 Sources: Live Windows CIM/CLI measurements (25 Nov 2026) and external workspace context specifications (`metadata.txt` and `agents_ie212.md`).
+
+
+### Storage & Execution Split Update (1 December 2026)
+- `docker-compose.yml` now binds MinIO object storage, Iceberg REST SQLite WAL catalog, and `/spark-tmp` under `${IE212_DOCKER_DATA_DIR:-./.docker-volumes}` so Vy's 12h Lakehouse execution remains off system drive `C:` (only 21.80 GiB free) and targets `D:` (`154.18 GiB` free).
+- Default container `SPARK_DRIVER_MEMORY` raised to `5g` (configurable to `6g` under a 10 GB WSL2 limit in `.wslconfig`). DuckDB memory limit defaults to `2GB` locally and `6GB` for production 12h runs.
+- Huy's Windows host (Java 1.8, 7.73 GiB RAM) runs all non-JVM Lakehouse, Graph, ML, Evaluation, and DuckDB/Pandas benchmark suites natively in `.venv`; PySpark stages execute in Vy's Linux OpenJDK 17 container and gracefully skip on Java < 17 hosts.

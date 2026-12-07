@@ -31,9 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIGS_DIR = REPO_ROOT / "configs"
 NONEXISTENT_DOTENV = REPO_ROOT / ".env.nonexistent"
 
-STUB_CLIS: list[tuple[str, str, str]] = [
-    ("run_gold.py", "gold", "configs/lakehouse.yaml"),
-    ("run_graphs.py", "graphs", "configs/features.yaml"),
+PROMOTED_CLIS: list[tuple[str, str, str]] = [
     ("run_features.py", "features", "configs/features.yaml"),
     ("run_train.py", "train", "configs/experiments.yaml"),
     ("run_evaluate.py", "evaluate", "configs/experiments.yaml"),
@@ -365,8 +363,8 @@ def test_load_and_validate_project_configs(tmp_path: Path, monkeypatch: pytest.M
     assert loaded_from_dot["lakehouse"]["minio"]["access_key"] == "dot_user"
 
 
-@pytest.mark.parametrize(("script_name", "_stage", "default_cfg"), STUB_CLIS)
-def test_stub_cli_help(
+@pytest.mark.parametrize(("script_name", "_stage", "default_cfg"), PROMOTED_CLIS)
+def test_stage_cli_help(
     script_name: str,
     _stage: str,
     default_cfg: str,
@@ -380,11 +378,11 @@ def test_stub_cli_help(
     assert "--check-config" in captured.out
     assert "--config-dir" in captured.out
     assert default_cfg in captured.out
-    assert "planned stub" in captured.out.lower()
+    assert "planned stub" not in captured.out.lower()
 
 
-@pytest.mark.parametrize(("script_name", "stage", "default_cfg"), STUB_CLIS)
-def test_stub_cli_check_config_succeeds(
+@pytest.mark.parametrize(("script_name", "stage", "default_cfg"), PROMOTED_CLIS)
+def test_stage_cli_check_config_succeeds(
     script_name: str,
     stage: str,
     default_cfg: str,
@@ -406,13 +404,13 @@ def test_stub_cli_check_config_succeeds(
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
     assert payload["stage"] == stage
-    assert payload["status"] == "planned_stub"
+    assert payload["status"] == "config_valid"
     assert payload["check_config"] is True
     assert payload["project_configs"] == sorted(DEFAULT_CONFIG_FILES)
 
 
-@pytest.mark.parametrize(("script_name", "stage", "_default_cfg"), STUB_CLIS)
-def test_stub_cli_rejects_invalid_custom_config(
+@pytest.mark.parametrize(("script_name", "stage", "_default_cfg"), PROMOTED_CLIS)
+def test_stage_cli_rejects_invalid_custom_config(
     script_name: str,
     stage: str,
     _default_cfg: str,

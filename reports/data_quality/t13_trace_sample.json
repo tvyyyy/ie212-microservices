@@ -1,0 +1,42 @@
+{
+  "call_stats": {
+    "ambiguity_reasons": {
+      "endpoint_conflict": 14,
+      "incompatible_sides:['ambiguous_zero']": 32,
+      "incompatible_sides:['callee']": 1,
+      "incompatible_sides:['caller']": 20,
+      "interface_conflict": 408,
+      "mq_same_sign_multiplicity": 1,
+      "multiplicity_gt_2": 292,
+      "non_two_sided_multiplicity": 119,
+      "rpctype_conflict": 101,
+      "timestamp_tolerance_exceeded": 8
+    },
+    "ambiguous_group_count": 996,
+    "ambiguous_row_count": 2530,
+    "canonical_call_count": 17160,
+    "canonical_coverage_over_groups": 0.9451421017845341,
+    "exact_duplicates_collapsed": 1620,
+    "group_count_traceid_rpcid": 18156,
+    "invalid_duration_call_count": 505,
+    "paired_two_sided_count": 1346,
+    "raw_row_count": 22656,
+    "repaired_endpoint_count": 351,
+    "self_loop_call_count": 1378,
+    "sentinel_call_count": 1925
+  },
+  "rows_by_protocol": {
+    "db": 1176,
+    "http": 874,
+    "mc": 10238,
+    "mq": 1044,
+    "rpc": 8811,
+    "userDefined": 513
+  },
+  "scope": "first 512 distinct trace IDs sorted lexically in CASPER partition -10",
+  "source_sha256": [
+    "99e37af49cd19d7a87196fa0918b431fa71a74893987d799180ead590101525e"
+  ],
+  "trace_count": 512,
+  "verified_source_references": 22656
+}

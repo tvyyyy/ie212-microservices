@@ -1,0 +1,10 @@
+dimension,variant,count_primary,count_secondary,mean_metric,secondary_metric,tail_or_concentration,scope_note
+topology,full_graph,12647,34864,5.5107,624,gini=0.9690; top5=0.9275,full_12h_production
+topology,stateless_only,3177,11397,7.1640,335,gini=0.9656; top5=0.9096,full_12h_production
+trace_completeness,all_traces,2079687,0,11.6875,p95=36.00,depth_mean=6.8027; std=3.1614,full_12h_production
+trace_completeness,structurally_complete,279747,0,6.7066,p95=16.00,depth_mean=4.6346; std=0.8603,full_12h_production
+trace_completeness,clean_traces,0,0,0.0000,p95=0.00,depth_mean=0.0000; std=0.0000,full_12h_production
+partition_convergence,partitions_25pct,520566,50,11.6873,depth_mean=6.7968,partitions=50/200,full_12h_production
+partition_convergence,partitions_50pct,1040551,100,11.6924,depth_mean=6.8048,partitions=100/200,full_12h_production
+partition_convergence,partitions_75pct,1560559,150,11.6882,depth_mean=6.8032,partitions=150/200,full_12h_production
+partition_convergence,partitions_100pct,2079687,200,11.6875,depth_mean=6.8027,partitions=200/200,full_12h_production

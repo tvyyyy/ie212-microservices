@@ -3,27 +3,42 @@ target:
   name: "y_next_minute_mean_rpc_rt_ms"
   rt_metric: "providerRPC_RT"
   mcr_metric: "providerRPC_MCR"
+  weight_metric: "providerRPC_MCR"         # additive from fd3a6ba
   formula: "mean_rt(s,t) = sum_i(providerRPC_MCR * providerRPC_RT) / sum_i(providerRPC_MCR); y(s,t) = mean_rt(s,t+1)"
   horizon_minutes: 1
+  expected_window_ms: 60000                # additive from fd3a6ba
   require_consecutive_minute: true
   zero_denominator_policy: "null_unlabeled"
   forbid_zero_imputation: true
   forbid_unweighted_container_mean: true
+  min_container_coverage: 0.80
 
 temporal_split:
   strategy: "chronological_by_target_minute"
+  split_on: "target_minute"                # additive from fd3a6ba splits.split_on
   ratios:
     train: 0.70
     validation: 0.15
     test: 0.15
   total_window_minutes: 720
   warmup_window_minutes: 180
+  warmup_fraction_fallback: 0.35           # additive from fd3a6ba train_only_graph
   common_cohort_keys:
     - "service_id"
     - "target_minute"
   graph_snapshots:
     descriptive: "descriptive_full_window"
     predictive: "train_only"
+
+# Additive non-conflicting Week 2 section from fd3a6ba (mirrors temporal_split warm-up policy)
+train_only_graph:
+  warmup_minutes: 180
+  warmup_fraction_fallback: 0.35
+
+expanding_graph:
+  enabled: true
+  initial_warmup_minutes: 60
+  step_minutes: 60
 
 feature_sets:
   A:
@@ -37,11 +52,20 @@ feature_sets:
       - "instance_cpu_usage"
       - "instance_memory_usage"
 
-  B:
+  A_id:
     extends: "A"
-    description: "A + structural centrality from train_only service dependency graph via NetworKit."
+    description: "A + static service identity control (service_id and Train-only historical service stats)."
+    categorical_columns: ["service_id"]
+    train_summary_columns:
+      - "train_service_mean_rt"
+      - "train_service_std_rt"
+      - "train_service_mean_mcr"
+
+  B:
+    extends: "A_id"
+    description: "A_id + causal pre-t structural centrality (expanding every 60m capped by train_end_minute, or train_only warmup) via NetworKit."
     graph_engine: "networkit"
-    snapshot_policy: "train_only"
+    snapshot_policy: "expanding_or_train_only"
     remove_self_loops: true
     edge_weight_column: "observed_call_count"
     unseen_service_flag: "is_unseen_in_train_graph"
@@ -52,25 +76,46 @@ feature_sets:
       pagerank:
         directed: true
         damping: 0.85
+        tolerance: 1.0e-6                  # additive from fd3a6ba graphs.pagerank
         weighted: true
+        distribute_sinks: true
       estimate_betweenness:
         directed: true
         n_samples: 256
         seed: 1217
         normalized: true
+        weighted: false                    # additive from fd3a6ba graphs.approx_betweenness
       core_decomposition:
         undirected: true
+        projection: "simple_undirected"    # additive from fd3a6ba graphs.kcore
         remove_self_loops: true
 
-  C:
+  B_dynamic:
     extends: "B"
-    description: "B + host load and co-located container activity excluding own container/service."
+    description: "B + dynamic 1-hop upstream caller MCR and downstream callee RT propagation at origin minute t."
+    propagation_columns:
+      - "upstream_weighted_mcr_t"
+      - "upstream_mcr_delta_1m"
+      - "upstream_active_callers"
+      - "downstream_weighted_rt_t"
+      - "downstream_rt_delta_1m"
+      - "downstream_max_rt_zscore"
+      - "downstream_active_callees"
+
+  C:
+    extends: "B_dynamic"
+    description: "B_dynamic + host load and co-located container activity excluding own container/service."
     host_aggregation_key: ["nodeid", "minute_bucket"]
     exclude_self_container: true
     exclude_self_service: true
     host_to_service_weighting: "container_count_weighted"
     require_30s_to_60s_alignment: true
     alignment_window_rule: "minute_t_00s_and_30s_only"
+    neighbor_columns:
+      - "coloc_other_cpu_sum"
+      - "coloc_other_mem_sum"
+      - "coloc_other_container_count"
+      - "coloc_other_service_count"
     forbidden_expressions:
       - "node_cpu_usage - sum(instance_cpu_usage)"
     forbidden_reason: "Alibaba Issue #119: Node bare-metal capacity denominator is incompatible with container quota denominator."

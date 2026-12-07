@@ -1,8 +1,10 @@
 """Independent DuckDB verification of exported T10 snapshots and rerun counts."""
 from __future__ import annotations
 import argparse
+from collections.abc import Sequence
 import json
 from pathlib import Path
+import shutil
 import duckdb
 from ie212.quality.sample_profile import literal, ident, records
 
@@ -11,14 +13,15 @@ def verify(report_path: Path, snapshots: Path, first_run: Path | None = None):
     report = json.loads(report_path.read_text(encoding="utf-8"))
     if report["status"] != "passed":
         raise ValueError("Silver must finish successfully before independent verification")
-    connection = duckdb.connect()
-    connection.execute("SET memory_limit='1GB'")
-    connection.execute("SET threads=2")
     spill = snapshots.parent / "verify-spill"
     spill.mkdir(parents=True, exist_ok=True)
-    connection.execute(f"SET temp_directory={literal(spill)}")
+    connection: duckdb.DuckDBPyConnection | None = None
     checks = {}
     try:
+        connection = duckdb.connect()
+        connection.execute("SET memory_limit='1GB'")
+        connection.execute("SET threads=2")
+        connection.execute(f"SET temp_directory={literal(spill)}")
         for dataset, stats in report["datasets"].items():
             name = {"oss_node":"node", "oss_msresource":"ms_resource", "oss_msrtqps":"ms_rt_qps"}[dataset]
             entities = ["nodeid"] if dataset == "oss_node" else ["msname", "msinstanceid"]
@@ -30,15 +33,22 @@ def verify(report_path: Path, snapshots: Path, first_run: Path | None = None):
             if duplicates:
                 raise AssertionError(f"Duplicate canonical keys in {name}")
             pointers = records(connection, "SELECT ptr.source_file file,ptr.source_sha256 sha256,count(*) pointers,min(ptr.source_row_offset) min_offset,max(ptr.source_row_offset) max_offset,count(DISTINCT ptr.source_row_offset) unique_offsets FROM (SELECT source_lineage FROM native UNION ALL SELECT source_lineage FROM rejected),unnest(source_lineage) t(ptr) GROUP BY 1,2")
-            # Each accepted development dataset contains exactly one source file.
-            # Distinct integer offsets covering 0..N-1 prove no pointer was lost or reused.
-            if len(stats["sources"]) != 1 or len(pointers) != 1:
-                raise ValueError("This acceptance verifier requires one input file per dataset")
-            ptr, source = pointers[0], stats["sources"][0]
+            # Support both single-file development snapshots and multi-file 12h cohorts.
+            # Distinct integer offsets covering 0..N_file-1 per file prove zero pointer loss or duplication.
+            if not stats["sources"] or not pointers:
+                raise ValueError("No source pointer lineage found for dataset verification")
+            expected_sources = {(s["source_file"], s["source_sha256"]) for s in stats["sources"]}
+            observed_sources = {(p["file"], p["sha256"]) for p in pointers}
+            if expected_sources != observed_sources:
+                raise AssertionError(f"Source file/SHA mismatch for {name}: {expected_sources} vs {observed_sources}")
+            total_pointers = 0
+            for ptr in pointers:
+                assert ptr["pointers"] == ptr["unique_offsets"]
+                assert ptr["min_offset"] == 0
+                assert ptr["max_offset"] == ptr["unique_offsets"] - 1
+                total_pointers += int(ptr["pointers"])
             expected = stats["input_rows"]
-            assert ptr["file"] == source["source_file"] and ptr["sha256"] == source["source_sha256"]
-            assert ptr["pointers"] == ptr["unique_offsets"] == expected
-            assert ptr["min_offset"] == 0 and ptr["max_offset"] == expected - 1
+            assert total_pointers == expected, f"Total pointers {total_pointers} != input_rows {expected}"
             result = {"canonical_duplicate_keys": duplicates, "source_pointer_coverage": pointers,
                       "all_source_offsets_covered_once": True}
             if dataset != "oss_msrtqps":
@@ -71,13 +81,36 @@ def verify(report_path: Path, snapshots: Path, first_run: Path | None = None):
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps({"independent_verification": "passed", "datasets": list(checks), "rerun": report.get("rerun_comparison")},indent=2))
     finally:
-        connection.close()
+        try:
+            if connection is not None:
+                connection.close()
+        finally:
+            shutil.rmtree(spill, ignore_errors=True)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--report", default="reports/data_quality/t10_silver_acceptance.json")
+    p.add_argument(
+        "--snapshots",
+        "--silver-dir",
+        dest="snapshots",
+        default="artifacts/t10/silver",
+        help="Directory containing exported T10 Silver Parquet snapshots.",
+    )
+    p.add_argument("--first-run", default=None)
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    verify(
+        Path(args.report),
+        Path(args.snapshots),
+        Path(args.first_run) if args.first_run else None,
+    )
+    return 0
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--report", default="reports/data_quality/t10_silver_acceptance.json")
-    p.add_argument("--snapshots", default="artifacts/t10/silver")
-    p.add_argument("--first-run", default=None)
-    args = p.parse_args()
-    verify(Path(args.report), Path(args.snapshots), Path(args.first_run) if args.first_run else None)
+    raise SystemExit(main())

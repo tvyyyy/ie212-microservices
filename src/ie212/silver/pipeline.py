@@ -15,12 +15,20 @@ from ie212.silver.metrics import SPECS, normalize_metric_groups, align_resource_
 
 def run_silver_metrics(config: dict[str, Any], bronze_root: Path, output: Path,
                        report_path: Path, datasets: list[str], namespace: str = "silver",
-                       threads: int = 2, target: str = "container") -> dict[str, Any]:
+                       threads: int = 2, target: str = "container",
+                       shuffle_partitions: int | None = None,
+                       export_local_parquet: bool = True) -> dict[str, Any]:
     namespace = validate_sql_identifier(namespace)
     settings = resolve_lakehouse_settings(config, target=target, require_credentials=True)
     conf = build_spark_iceberg_conf(settings)
-    conf.update({"spark.app.name": "ie212-t10-silver", "spark.master": f"local[{threads}]",
-                 "spark.sql.shuffle.partitions": "8", "spark.sql.adaptive.coalescePartitions.enabled": "false"})
+    eff_shuffle = int(shuffle_partitions) if shuffle_partitions is not None else max(32, threads * 32)
+    conf.update({
+        "spark.app.name": "ie212-t10-silver",
+        "spark.master": f"local[{threads}]",
+        "spark.sql.shuffle.partitions": str(eff_shuffle),
+        "spark.sql.adaptive.enabled": "true",
+        "spark.sql.adaptive.coalescePartitions.enabled": "true",
+    })
     spark = _create_default_spark_session(conf)
     spark.sparkContext.setLogLevel("WARN")
     report: dict[str, Any] = {"stage": "silver_metrics", "task": "T10", "status": "running",
@@ -42,15 +50,19 @@ def run_silver_metrics(config: dict[str, Any], bronze_root: Path, output: Path,
             grouped = normalize_metric_groups(raw, dataset).persist(StorageLevel.DISK_ONLY)
             canonical = grouped.filter(F.col("quarantine_reason") == "")
             quarantine = grouped.filter(F.col("quarantine_reason") != "")
+            minute_frame = None
             try:
+                grouped.count()
                 stats = summarize_outputs(raw, canonical, quarantine)
                 stats["quarantine_reasons"] = [r.asDict() for r in quarantine.groupBy("quarantine_reason").agg(F.sum("observation_count").alias("source_rows")).collect()]
                 stats["input"] = path.as_posix()
                 stats["sources"] = [r.asDict() for r in raw.select("source_file", "source_sha256").distinct().collect()]
+                raw.unpersist()
                 stats["tables"] = []
                 outputs = [(SPECS[dataset]["table"], canonical), (SPECS[dataset]["table"] + "_quarantine", quarantine)]
                 if dataset != "oss_msrtqps":
-                    outputs.append((SPECS[dataset]["table"] + "_minute", align_resource_minutes(canonical, dataset).persist(StorageLevel.DISK_ONLY)))
+                    minute_frame = align_resource_minutes(canonical, dataset).persist(StorageLevel.DISK_ONLY)
+                    outputs.append((SPECS[dataset]["table"] + "_minute", minute_frame))
                 for name, frame in outputs:
                     full_name = f"{settings.catalog_name}.{namespace}.{name}"
                     (frame.writeTo(full_name).using("iceberg")
@@ -61,7 +73,8 @@ def run_silver_metrics(config: dict[str, Any], bronze_root: Path, output: Path,
                     expected_rows, actual_rows = frame.count(), readback.count()
                     if expected_rows != actual_rows:
                         raise RuntimeError(f"Iceberg readback row mismatch for {full_name}")
-                    readback.write.mode("overwrite").parquet(str(output / name), compression="zstd")
+                    if export_local_parquet:
+                        readback.write.mode("overwrite").parquet(str(output / name), compression="zstd")
                     stats["tables"].append({"table": full_name, "rows": actual_rows, "iceberg_readback_passed": True})
                     if name.endswith("_minute"):
                         stats["minute_windows"] = readback.agg(
@@ -76,6 +89,8 @@ def run_silver_metrics(config: dict[str, Any], bronze_root: Path, output: Path,
                 report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
                 print(f"Verified Silver {dataset}: {stats}", flush=True)
             finally:
+                if minute_frame is not None:
+                    minute_frame.unpersist()
                 raw.unpersist()
                 grouped.unpersist()
         if set(datasets) == set(SPECS):
@@ -107,4 +122,10 @@ def run_silver_metrics(config: dict[str, Any], bronze_root: Path, output: Path,
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         raise
     finally:
+        try:
+            catalog = getattr(spark, "catalog", None)
+            if catalog is not None:
+                catalog.clearCache()
+        except Exception:
+            pass
         spark.stop()

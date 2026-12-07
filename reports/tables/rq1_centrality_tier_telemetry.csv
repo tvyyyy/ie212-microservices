@@ -1,0 +1,4 @@
+tier,service_count,median_pagerank,mean_mcr,median_mcr,mean_rt_ms,median_rt_ms,mean_cpu,mean_mem,scope_note
+top_10pct_pagerank,105,0.000177,42939.3426,9668.0703,37.6726,11.2411,0.1853,0.6434,full_12h_production
+middle_40pct_pagerank,419,0.000080,6220.4921,1001.7676,31.7940,12.9548,0.1421,0.6244,full_12h_production
+bottom_50pct_pagerank,523,0.000063,3183.4707,150.7236,47.0491,15.8065,0.1386,0.6104,full_12h_production

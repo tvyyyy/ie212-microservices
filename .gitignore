@@ -28,6 +28,7 @@ metastore_db/
 derby.log
 warehouse/
 minio-data/
+.docker-volumes/
 *.parquet
 *.tar.gz
 *.csv.gz

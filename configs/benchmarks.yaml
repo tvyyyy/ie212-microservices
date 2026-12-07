@@ -20,15 +20,15 @@ engines:
 workloads:
   aggregate_metrics:
     description: "Filter and aggregate MSRTQps container metrics to service-minute grain."
-    inputs: ["bronze.ms_rt_qps"]
+    inputs: ["silver.ms_rt_qps"]
     core_scaling_candidate: false
   join_metrics_resources_host:
     description: "Align 30s Node/MSResource to 60s and join with 60s MSRTQps."
     inputs: ["silver.ms_rt_qps", "silver.ms_resource", "silver.node"]
     core_scaling_candidate: true
   aggregate_edges:
-    description: "Aggregate MSCallGraph calls into directed service dependency edges."
-    inputs: ["silver.ms_call_graph"]
+    description: "Aggregate calls_canonical into directed service dependency edges."
+    inputs: ["silver.calls_canonical"]
     core_scaling_candidate: true
 
 scales: [0.10, 0.25, 0.50, 1.00]
@@ -43,7 +43,8 @@ core_scaling:
 
 execution_policy:
   fixed_cpu_limit: 4
-  fixed_memory_limit_gb: 8
+  fixed_memory_limit_gb: 6
+  runner_isolation: "subprocess"
   timeout_seconds: 1800
   cache_policy: "document_cold_and_warm_cache_order"
   warmup_runs: 1

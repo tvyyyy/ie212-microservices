@@ -5,6 +5,7 @@
 # Install Week 1 environment:
 #   uv pip install -e . -r requirements.txt
 
+numpy>=2.0,<3.0
 pandas>=2.2,<3.0
 pyarrow>=18.0,<27,!=25.0.0
 duckdb==2.0.1
@@ -13,11 +14,11 @@ pyyaml==6.0.4
 boto3==1.44.11
 pytest==9.2.0
 
-# Week 2+ optional dependencies (install via `uv pip install -e ".[ml,viz]"` or `".[all]"`):
-# lightgbm
-# scikit-learn
-# networkit
-# scipy
-# matplotlib
-# seaborn
-# streamlit
+# Full lakehouse ML, graph centrality, visualization, and dashboard dependencies (installed in container & .venv).
+lightgbm==4.7.0
+scikit-learn==1.9.1
+networkit==11.3
+scipy==1.18.1
+matplotlib==3.11.2
+seaborn==0.13.2
+streamlit==1.67.0

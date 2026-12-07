@@ -1,0 +1,13 @@
+model_name,base_set,extended_set,n_paired_services,pooled_delta_mae,boot_ci95_low,boot_ci95_high,wilcoxon_p,holm_p,rank_biserial,significant_holm_05,scope_note
+lightgbm,A,A_id,1187,-0.151197,-0.172611,-0.111939,6.01419e-18,2.40567e-17,-0.2893,True,full_12h_production
+lightgbm,A_id,B,1187,-0.019034,-0.038626,0.017370,1.10137e-06,3.30412e-06,-0.1633,True,full_12h_production
+lightgbm,A,B,1187,-0.170231,-0.188157,-0.130859,2.40358e-25,1.20608e-24,-0.3486,True,full_12h_production
+lightgbm,B,B_dynamic,1187,-0.016940,-0.044985,0.000592,0.00438709,0.00877418,0.0955,True,full_12h_production
+lightgbm,B_dynamic,C,1187,0.049712,0.029927,0.067382,0.052836,0.052836,-0.0649,False,full_12h_production
+lightgbm,A,C,1187,-0.137459,-0.153229,-0.106736,2.01013e-25,1.20608e-24,-0.3492,True,full_12h_production
+ridge,A,A_id,1187,-59016.508541,-84497.267038,-37478.363815,8.45198e-06,4.22599e-05,0.1492,True,full_12h_production
+ridge,A_id,B,1187,19450.193508,11811.199502,28008.777037,0.050557,0.202228,0.0655,False,full_12h_production
+ridge,A,B,1187,-39566.315033,-56677.639708,-25847.689124,0.0718256,0.215477,0.0603,False,full_12h_production
+ridge,B,B_dynamic,1187,8080.682085,4507.208222,11162.376539,0.496335,0.837976,0.0228,False,full_12h_production
+ridge,B_dynamic,C,1187,7552.539654,5373.751384,11093.566425,9.33401e-11,5.6004e-10,-0.2170,True,full_12h_production
+ridge,A,C,1187,-23933.093294,-34859.760425,-16040.479051,0.418988,0.837976,-0.0271,False,full_12h_production

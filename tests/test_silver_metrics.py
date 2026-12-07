@@ -1,13 +1,20 @@
 """Synthetic fixtures only: key conflicts, boundaries, lineage, missing values."""
 import importlib.util
+import json
 from pathlib import Path
 import pytest
 from pyspark.sql import SparkSession
 from ie212.silver.metrics import normalize_metrics, align_resource_minutes, summarize_outputs
+from ie212.smoke_test import detect_java_major_version
 
 
 @pytest.fixture(scope="module")
 def spark():
+    major = detect_java_major_version()
+    if major is None or major < 17:
+        pytest.skip(
+            f"PySpark 4.1.4 requires Java 17+ (detected Java {major}); run inside Docker Spark container."
+        )
     session = (SparkSession.builder.master("local[2]").appName("t10-fixtures")
                .config("spark.sql.shuffle.partitions", "2").getOrCreate())
     session.sparkContext.setLogLevel("ERROR")
@@ -84,9 +91,26 @@ def test_rt_zero_missing_negative_and_http_policy(spark):
 
 
 def test_silver_cli_validates_without_running_pipeline(capsys):
-    p = Path(__file__).parents[1] / "scripts/run_silver.py"
+    repo_root = Path(__file__).resolve().parents[1]
+    p = repo_root / "scripts/run_silver.py"
     spec = importlib.util.spec_from_file_location("silver_cli", p)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module.main(["--check-config"]) == 0
-    assert '"status": "validated"' in capsys.readouterr().out
+    assert (
+        module.main(
+            [
+                "--check-config",
+                "--config",
+                str(repo_root / "configs/lakehouse.yaml"),
+                "--config-dir",
+                str(repo_root / "configs"),
+                "--dotenv",
+                str(repo_root / ".env.nonexistent"),
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["stage"] == "silver"
+    assert payload["status"] in {"config_valid", "validated"}
+    assert payload["check_config"] is True
