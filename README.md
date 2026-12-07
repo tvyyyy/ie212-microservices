@@ -44,10 +44,10 @@ flowchart TB
     calls --> ingest
 
     bronze["Bronze — MinIO<br/>Immutable raw inputs<br/>Partitioned Parquet and file lineage"]
-    silver["Silver — Iceberg REST (metrics) & DuckDB Parquet (calls/traces)<br/>Schema and unit normalization; quality flags<br/>Caller/callee separation and deduplication<br/>Trace validation, time alignment, and entity joins"]
+    silver["Silver — Iceberg REST (metrics) & Python/PyArrow ZSTD Parquet (calls/traces)<br/>DuckDB traceid scan/sort; 6-rpctype normalization & quality flags<br/>Caller/callee separation, deduplication, and trace-tree validation<br/>30s-to-60s time alignment and entity joins"]
     gold["Gold — Out-of-core DuckDB SQL Parquet<br/>Trace statistics and service edges<br/>Service-minute metrics and next-minute labels"]
     ingest --> bronze
-    bronze -->|"PySpark / DuckDB"| silver
+    bronze -->|"PySpark / DuckDB + PyArrow"| silver
     silver -->|"DuckDB SQL"| gold
 
     fullgraph["Descriptive graph<br/>Full observation window"]
@@ -79,7 +79,7 @@ flowchart TB
     style ext stroke-dasharray: 5 5
 ```
 
-MinIO provides object storage (`9000`/`9001`), Parquet provides the columnar file representation, and Apache Iceberg manages the 8 Silver telemetry tables (`node`, `ms_resource`, `ms_rt_qps`, their quarantine tables, and minute projections) through an **Iceberg REST Catalog** (`8181`, backed by `s3://silver/warehouse`) deployed on Docker Linux on the primary execution host. **PySpark 4.1.4** (`iceberg-spark-runtime-4.1_2.13:1.11.0`) executes Silver telemetry ETL (exporting local ZSTD Parquet snapshots alongside Iceberg tables) and Spark RQ3 workloads, while **DuckDB 2.0.1** executes Silver calls/traces normalization (`T13/T14`), out-of-core Gold SQL aggregation (`T17–T20, T24`), and causal feature engineering (`T25–T26`) directly on ZSTD Parquet snapshots, and **NetworKit 11.3** computes all four centrality measures (`Degree`, `PageRank`, `EstimateBetweenness`, `CoreDecomposition`) on Python 3.12. The Spark deployment operates locally; distributed multi-node scalability claims require separate empirical evidence.
+MinIO provides object storage (`9000`/`9001`), Parquet provides the columnar file representation, and Apache Iceberg manages the 8 Silver telemetry tables (`node`, `ms_resource`, `ms_rt_qps`, their quarantine tables, and minute projections) through an **Iceberg REST Catalog** (`8181`, backed by `s3://silver/warehouse`) deployed on Docker Linux on the primary execution host. **PySpark 4.1.4** (`iceberg-spark-runtime-4.1_2.13:1.11.0`) executes Silver telemetry ETL (exporting local ZSTD Parquet snapshots alongside Iceberg tables) and Spark RQ3 workloads, while **DuckDB 2.0.1** scans and sorts CASPER partitions by `traceid` for **Python/PyArrow** (`silver/calls.py`, `silver/traces.py`) to normalize all 6 `rpctype`s and validate connected trace trees into Silver ZSTD Parquet snapshots (`T13/T14`), and executes out-of-core Gold SQL aggregation (`T17–T20, T24`) and causal feature engineering (`T25–T26`) directly on ZSTD Parquet snapshots, and **NetworKit 11.3** computes all four centrality measures (`Degree`, `PageRank`, `EstimateBetweenness`, `CoreDecomposition`) on Python 3.12. The Spark deployment operates locally; distributed multi-node scalability claims require separate empirical evidence.
 
 RQ3 evaluates transformations on fixed, documented ZSTD Parquet snapshots from Bronze/Silver (`artifacts/full12h/`). Native DuckDB `iceberg_scan('s3://...')` via REST catalog `ATTACH` was validated in `T08`; because Gold tables and Silver calls are persisted directly as Parquet snapshots rather than Iceberg tables in `s3://gold`, RQ3 compares DuckDB, Pandas, and PySpark directly over the shared Parquet snapshots so no separate catalog-export step confounds engine timings.
 
@@ -204,8 +204,8 @@ All six Medallion/RQ pipeline stages and unit/E2E test suites have been implemen
 - **Stage Gate T45a (`scripts/run_stage_gate_t45a.py`, `ie212.quality.leakage_audit.verify_gold_parquet_dir_sql`)**: SQL-backed verification preserving valid zero-MCR recovery transitions while blocking zero-imputed targets, gap jumps, duplicate keys, split overlaps, warmup leakage, and Issue #119 expressions.
 - **RQ1 Graph & Sensitivity (`scripts/run_graphs.py`, `src/ie212/graphs/`)**: Normalized discrete truncated Burr XII / LogNormal / Exponential / Power-Law MLE over `{1..cutoff}`, multi-start `L-BFGS-B`, NetworKit `SinkHandling.DistributeSinks` PageRank, out-of-core SQL 4-curve degree computation, `in_call_count` load concentration, and `rq1_sensitivity.json` (`full_graph` vs `stateless_only`, trace completeness cohorts, partition convergence).
 - **RQ2 Causal Forecasting & Evaluation (`scripts/run_features.py`, `scripts/run_train.py`, `scripts/run_evaluate.py`)**: Causal millisecond `RANGE` windows, expanding pre-`t` (60-min cadence) / warmup-only graphs, 5-level ablation ladder (`A -> A_id -> B -> B_dynamic -> C`), `Persistence`, `MovingAverage`, `Ridge`, deterministic `GlobalLightGBM` (`seed=1217`, `log1p`, identical trial budget), Stage Gate T45b common-cohort parity check, Holm-Wilcoxon + 15-min moving-block bootstrap CIs, and conditional super-service `p95` + hypothetical SLO alerts.
-- **RQ3 Isolated Benchmarks (`scripts/run_benchmark.py`, `src/ie212/benchmarks/`)**: Separate subprocess workers per `(engine, workload, fraction, cores)` cell with 25ms recursive process-tree RSS polling (Linux `/proc` + JVM / Windows `psapi` / `psutil`), Java < 17 graceful skip (`skipped_java_lt_17`), and checksum equivalence audit.
-- **Dashboard & Academic Report**: 4-tab Explorer (`dashboard/app.py`), 300 DPI architecture diagram (`../pipeline.png`), and XeLaTeX report (`docs/main.tex` with `\IfFileExists` guards for full 12h tables/figures).
+- **RQ3 Isolated Benchmarks (`scripts/run_benchmark.py`, `src/ie212/benchmarks/`)**: Separate subprocess workers per `(engine, workload, fraction, cores)` cell with atomic JSON IPC, 25ms recursive process-tree RSS and temporary spill (`spill_mb`) polling (Linux `/proc` + JVM / Windows `psapi` / `psutil`), sargable Parquet pushdown, Java < 17 graceful skip (`skipped_java_lt_17`), and checksum equivalence audit.
+- **Dashboard & Academic Report**: 4-tab Explorer (`dashboard/app.py`), 300 DPI architecture diagram (`reports/figures/pipeline.png`), and XeLaTeX report (`docs/main.tex` with `\IfFileExists` guards for full 12h tables/figures).
 
 ---
 
@@ -221,7 +221,7 @@ memory=10GB
 processors=8
 swap=4GB
 ```
-Restart WSL2 once (`wsl --shutdown` in PowerShell), then clone/pull onto `D:\DoAn\IE212\ie212-microservices`, create `D:\ie212_data\docker_volumes\{minio,iceberg-rest,spark-tmp}`, and configure `.env`:
+Restart WSL2 once (`wsl --shutdown` in PowerShell), then clone/pull onto `D:\ie212-microservices` (or `<REPO_ON_D_DRIVE>`), create `D:\ie212_data\docker_volumes\{minio,iceberg-rest,spark-tmp}`, and configure `.env`:
 ```env
 MINIO_ROOT_USER=ie212admin
 MINIO_ROOT_PASSWORD=<strong-password>
@@ -231,7 +231,7 @@ SPARK_EXECUTOR_MEMORY=2g
 ```
 Start the Lakehouse stack:
 ```powershell
-cd D:\DoAn\IE212\ie212-microservices
+cd D:\ie212-microservices
 docker compose up -d --build
 ```
 
@@ -250,7 +250,7 @@ python scripts/run_bronze.py \
   --download-dir /spark-tmp/bronze_dl \
   --output-dir artifacts/full12h/bronze
 
-# 2. Silver metrics (PySpark 4.1.4 + Iceberg REST) + Silver calls & traces (DuckDB SQL)
+# 2. Silver metrics (PySpark 4.1.4 + Iceberg REST) + Silver calls & traces (DuckDB traceid scan/sort + Python/PyArrow 6-rpctype normalization & trace-tree validation)
 python scripts/run_silver.py \
   --mode all \
   --bronze-dir artifacts/full12h/bronze \
@@ -313,7 +313,7 @@ python scripts/run_evaluate.py \
   --gate-report-path reports/data_quality/stage_gate_t45b.md \
   --scope-note full_12h_production
 
-# 9. RQ3 subprocess-isolated benchmarks (DuckDB vs Pandas vs PySpark on OpenJDK 17; 5GB worker cap inside 9GB container)
+# 9. RQ3 subprocess-isolated benchmarks (DuckDB vs Pandas vs PySpark on OpenJDK 17; 6GB worker cap, 7200s timeout inside 9GB container)
 python scripts/run_benchmark.py \
   --silver-dir artifacts/full12h/silver \
   --gold-dir artifacts/full12h/gold \
@@ -323,7 +323,8 @@ python scripts/run_benchmark.py \
   --figures-dir reports/figures \
   --fractions 0.1 0.25 0.5 1.0 \
   --scaling-cores 1 2 4 8 \
-  --memory-limit-gb 5 \
+  --memory-limit-gb 6 \
+  --timeout-sec 7200 \
   --scope-note full_12h_production
 
 # 10. Launch 4-tab Streamlit Explorer

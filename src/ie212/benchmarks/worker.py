@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import statistics
-import sys
 import time
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from ie212.benchmarks.workloads import (
+    RESULT_PREFIX,
     canonical_workload_name,
     close_engine,
     detect_java_major_version,
@@ -18,7 +19,11 @@ from ie212.benchmarks.workloads import (
     init_engine,
 )
 
-RESULT_PREFIX = "IE212_BENCH_RESULT:"
+__all__ = [
+    "RESULT_PREFIX",
+    "build_parser",
+    "run_worker",
+]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,6 +35,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--memory-limit-gb", type=int, default=6)
     p.add_argument("--warmup-runs", type=int, default=1)
     p.add_argument("--timed-runs", type=int, default=3)
+    p.add_argument(
+        "--result-json",
+        default=None,
+        help="Optional file path to write the structured JSON result payload atomically (UTF-8).",
+    )
     return p
 
 
@@ -46,10 +56,31 @@ def _quantile_iqr(values: list[float]) -> tuple[float, float]:
     return med, float(q75 - q25)
 
 
+def _emit_result(payload: Mapping[str, Any], result_json_path: str | None) -> None:
+    encoded = json.dumps(payload)
+    if result_json_path:
+        dst = Path(result_json_path)
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dst = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+            tmp_dst.write_text(encoded, encoding="utf-8")
+            os.replace(tmp_dst, dst)
+        except OSError:
+            try:
+                dst.write_text(encoded, encoding="utf-8")
+            except OSError:
+                pass
+    print("\n" + RESULT_PREFIX + encoded, flush=True)
+
+
 def run_worker(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     inputs_raw = Path(args.inputs_json)
-    inputs = json.loads(inputs_raw.read_text(encoding="utf-8")) if inputs_raw.is_file() else json.loads(args.inputs_json)
+    inputs = (
+        json.loads(inputs_raw.read_text(encoding="utf-8"))
+        if inputs_raw.is_file()
+        else json.loads(args.inputs_json)
+    )
     workload = canonical_workload_name(args.workload)
 
     if args.engine == "spark":
@@ -59,11 +90,11 @@ def run_worker(argv: Sequence[str] | None = None) -> int:
                 "status": "skipped_java_lt_17",
                 "engine": args.engine,
                 "workload": workload,
-                "cores": args.cores,
+                "cores": int(args.cores),
                 "spill_mb": "NA",
                 "reason": msg,
             }
-            print(RESULT_PREFIX + json.dumps(payload), flush=True)
+            _emit_result(payload, args.result_json)
             return 0
 
     handle: Any = None
@@ -108,7 +139,7 @@ def run_worker(argv: Sequence[str] | None = None) -> int:
             "checksum": float(last_res.get("checksum", 0.0)),
             "secondary_checksum": float(last_res.get("secondary_checksum", 0.0)),
         }
-        print(RESULT_PREFIX + json.dumps(payload), flush=True)
+        _emit_result(payload, args.result_json)
         return 0
     except Exception as exc:  # noqa: BLE001
         payload = {
@@ -119,7 +150,7 @@ def run_worker(argv: Sequence[str] | None = None) -> int:
             "spill_mb": "NA",
             "error": str(exc),
         }
-        print(RESULT_PREFIX + json.dumps(payload), flush=True)
+        _emit_result(payload, args.result_json)
         return 1
     finally:
         try:

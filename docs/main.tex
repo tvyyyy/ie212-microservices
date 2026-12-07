@@ -1,115 +1,460 @@
-% Biên dịch từ thư mục docs bằng XeLaTeX.
+% Biên dịch từ thư mục docs bằng XeLaTeX hoặc Tectonic.
 \documentclass[12pt,a4paper]{report}
 \usepackage{fontspec}
 \IfFontExistsTF{Times New Roman}{\setmainfont{Times New Roman}}{\setmainfont{lmroman10-regular.otf}[BoldFont=lmroman10-bold.otf,ItalicFont=lmroman10-italic.otf,BoldItalicFont=lmroman10-bolditalic.otf]}
+\IfFontExistsTF{Consolas}{\setmonofont{Consolas}[Scale=MatchLowercase]}{}
 \usepackage[margin=2.6cm]{geometry}
 \usepackage{booktabs,tabularx,graphicx,amsmath}
 \usepackage[hidelinks,plainpages=false,pdfpagelabels]{hyperref}
 \renewcommand{\chaptername}{Chương}
 \renewcommand{\contentsname}{Mục lục}
-\title{Cấu trúc phụ thuộc và hiệu năng microservice trong dữ liệu Alibaba}
-\author{Nguyễn Thúy Vy \and Trần Ngọc Gia Huy}
-\date{Đồ án IE212}
+\renewcommand{\figurename}{Hình}
+\renewcommand{\tablename}{Bảng}
+\renewcommand{\bibname}{Tài liệu tham khảo}
+\setlength{\emergencystretch}{2em}
+
+\title{\textbf{Phân tích đồ thị lời gọi, nhận diện dịch vụ trọng yếu và dự báo độ trễ microservices trên dữ liệu Alibaba bằng kiến trúc Data Lakehouse}}
+\author{Nguyễn Thúy Vy (24522071) \and Trần Ngọc Gia Huy (24520703)}
+\date{Đồ án môn học IE212 --- Công nghệ Dữ liệu lớn\\Trường Đại học Công nghệ Thông tin, ĐHQG-HCM\\Tháng 12 năm 2026}
+
 \begin{document}
 \hypersetup{pageanchor=false}
 \maketitle
+
+\begin{abstract}
+Báo cáo trình bày thiết kế, kiểm toán chất lượng dữ liệu và kết quả thực nghiệm tái lập đầu--cuối trên bộ dữ liệu công khai Alibaba \texttt{cluster-trace-microservices-v2021} trong cửa sổ 12 giờ kết hợp 200 phân vùng \texttt{CASPER Shuffled v2021} ($99.716.385$ bản ghi lời gọi nguồn, chuẩn hóa thành $70.367.228$ lời gọi chính tắc trên $2.082.546$ trace). Hệ thống triển khai kiến trúc \textit{Single-Host Hybrid Data Lakehouse} ba tầng Bronze--Silver--Gold: \texttt{Apache Iceberg REST Catalog} trên \texttt{MinIO} quản lý 8 bảng telemetry tầng Silver qua \texttt{PySpark 4.1.4}, trong khi nhánh chuẩn hóa lời gọi \texttt{Python/PyArrow}, tầng tổng hợp \texttt{Gold} out-of-core bằng \texttt{DuckDB 2.0.1} SQL và bộ kiểm chuẩn cô lập tiến trình con đọc/ghi trực tiếp trên các bản chụp \texttt{Parquet} nén \texttt{ZSTD} có đối soát checksum. Ở RQ1, phân phối kích thước call-graph rời rạc cắt đuôi phân vị $99\%$ ($K_{0.99}=72$) được mô tả tốt nhất bởi họ \texttt{Burr XII} ($\mathrm{AIC}=13.015.464{,}72$, $\mathrm{KS}=0{,}0255$); đồ thị dịch vụ phi tự nối gồm $12.647$ đỉnh và $34.847$ cạnh có hướng thể hiện mức bất bình đẳng lưu lượng cao ($\mathrm{Gini}=0{,}9690$, nhóm $5\%$ dịch vụ đầu nhận $92{,}75\%$ lời gọi) và tương quan hạng thuận có ý nghĩa thống kê giữa \texttt{PageRank} với lưu lượng RPC ($\rho=0{,}3924$, $p_{\text{Holm}}=7{,}07\times 10^{-36}$). Ở RQ2 (\texttt{run\_id}: \path{train_a6972331392645269fd8d4ad8a73a761}, $627.414$ mẫu Common Cohort trên $1.203$ dịch vụ, đạt hai cổng chống rò rỉ \texttt{T45a}/\texttt{T45b}), \texttt{Global LightGBM} tối ưu mất mát $L_1$ trên thang $\log(1+y)$ đạt $\mathrm{MAE}$ gộp tập Test thấp nhất ở bậc lịch sử nội tại $A$ ($4{,}3230\text{ ms}$) và $\mathrm{RMSE}$ gộp thấp nhất ở bậc đồng trú $C$ ($28{,}4982\text{ ms}$, cải thiện $+0{,}0497\text{ ms}$ $\mathrm{MAE}$ so với $B_{\text{dynamic}}$), trong khi bậc kiểm soát $A_{\text{id}}$ chứng minh phần lớn chênh lệch khi ghép đặc trưng đồ thị tĩnh bắt nguồn từ dị biệt mức nền dịch vụ. Ở RQ3, trên cùng đầu ra khớp checksum dưới trần $5\text{ GB}$ mỗi worker, \texttt{DuckDB} hoàn tất tác vụ tổng hợp cạnh toàn phần $100\%$ nhanh hơn \texttt{PySpark} $1{,}95$ lần về thực thi ấm ($25{,}713\text{ s}$ so với $50{,}158\text{ s}$) với đỉnh RSS thấp hơn $5{,}0$ lần ($336{,}3\text{ MB}$ so với $1.682{,}0\text{ MB}$), \texttt{PySpark} đạt hệ số tăng tốc $5{,}226\times$ khi mở rộng từ $1$ lên $8$ nhân CPU, còn \texttt{Pandas} chạm ngưỡng bảo vệ bộ nhớ ($\approx 5{,}89\text{ GB}$) ngay từ mức $10\%$.
+\end{abstract}
 \hypersetup{pageanchor=true}
+
 \tableofcontents
 
 \chapter{Giới thiệu}
-Một yêu cầu của người dùng có thể đi qua nhiều dịch vụ. Sơ đồ lời gọi cho biết yêu cầu đã đi qua đâu, còn số đo CPU, bộ nhớ và thời gian đáp ứng cho biết điều gì xảy ra tại các dịch vụ trong cùng khoảng thời gian. Một dịch vụ có nhiều bên phụ thuộc có thể phục vụ rất nhanh. Ngược lại, một dịch vụ ít xuất hiện trong trace vẫn có thể có độ trễ cao ở một số phút. Đồ án đặt hai nguồn quan sát này cạnh nhau ở cấp dịch vụ và giữ lại mức độ bao phủ của từng phép ghép.
+Trong một hệ thống microservices quy mô công nghiệp, một yêu cầu từ phía người dùng có thể kích hoạt chuỗi lời gọi qua hàng chục dịch vụ trung gian với nhiều giao thức giao tiếp khác nhau như RPC đồng bộ, HTTP, hàng đợi thông điệp (\texttt{mq}), bộ nhớ đệm phân tán (\texttt{mc}) và cơ sở dữ liệu (\texttt{db})~\cite{luo2021}. Sơ đồ lời gọi phân tán (\textit{call graph}) cho biết đường đi cấu trúc của yêu cầu giữa các đầu mút dịch vụ, trong khi chuỗi đo lường tài nguyên và hiệu năng (\textit{telemetry}) gồm mức sử dụng CPU, bộ nhớ và thời gian đáp ứng phản ánh trạng thái vận hành thực tế của các container và máy chủ vật lý trong cùng khoảng thời gian. Hai nguồn quan sát này bổ sung cho nhau nhưng không đồng nhất: một dịch vụ nằm ở tâm điểm phụ thuộc có thể được cấp phát nhiều bản sao và duy trì độ trễ thấp, ngược lại một dịch vụ ít xuất hiện trong tập trace lấy mẫu vẫn có thể phát sinh đột biến độ trễ tại một số phút do tranh chấp tài nguyên trên máy chủ triển khai. Đồ án đặt hai nguồn dữ liệu này trong cùng một kiến trúc lưu trữ và xử lý thống nhất ở cấp dịch vụ, đồng thời công bố tường minh độ phủ của từng phép ghép.
 
-Ba câu hỏi nghiên cứu sử dụng ba đơn vị quan sát khác nhau. RQ1 xét trace và dịch vụ: chuỗi lời gọi sâu bao nhiêu, phụ thuộc tập trung ở đâu, và thứ hạng dịch vụ liên hệ thế nào với tải và độ trễ? RQ2 xét một cặp dịch vụ--phút: biết lịch sử đến phút \(t\), cấu trúc phụ thuộc và tài nguyên của các container cùng host bổ sung bao nhiêu thông tin cho dự báo độ trễ ở phút \(t+1\)? RQ3 xét một lần thực thi truy vấn: với cùng đầu vào và kết quả đã đối soát, thời gian và bộ nhớ của DuckDB, Pandas và PySpark thay đổi thế nào theo quy mô dữ liệu?
+Ba câu hỏi nghiên cứu cốt lõi của đồ án sử dụng ba đơn vị quan sát tách biệt:
+\begin{enumerate}
+    \item \textbf{RQ1 --- Cấu trúc phụ thuộc và dịch vụ trọng yếu (đơn vị: trace và đỉnh dịch vụ)}: Cây lời gọi của từng trace có kích thước, độ sâu và cơ cấu giao thức theo tầng như thế nào so với nghiên cứu gốc của Luo và cộng sự~\cite{luo2021}? Mức tập trung lưu lượng lời gọi và thứ hạng trung tâm mạng (\texttt{Degree}, \texttt{PageRank}, \texttt{Approximate Betweenness}, \texttt{K-core}) nhạy ra sao trước chất lượng trace~\cite{huye2024} hay việc loại bỏ các nút lưu trữ trạng thái, và liên hệ phi nhân quả thế nào với tải cũng như độ trễ đo được~\cite{winchester2025,bakhtin2025}?
+    \item \textbf{RQ2 --- Giá trị dự báo của đặc trưng đồ thị và đồng trú (đơn vị: cặp dịch vụ--phút nhân quả $(s,t)$)}: Khi chỉ sử dụng thông tin quan sát được đến hết phút $t$ để dự báo độ trễ RPC trung bình phía cung cấp ở phút kế tiếp $t+1$, việc bổ sung tuần tự kiểm soát định danh tĩnh ($A_{\text{id}}$), vị trí cấu trúc trên đồ thị nhân quả tiền-$t$ ($B$), tín hiệu lan truyền tải/độ trễ 1-hop động ($B_{\text{dynamic}}$) và hoạt động đồng trú của các dịch vụ khác cùng máy chủ ($C$) mang lại thay đổi sai số như thế nào so với lịch sử nội tại ($A$) trên cùng tập khóa kiểm thử? Nhánh mở rộng có điều kiện khảo sát thêm dự báo phân vị $95\%$ (P95) từ các lời gọi RPC cá thể và bài toán cảnh báo vượt ngưỡng độ trễ giả định (\texttt{hypothetical\_slo\_threshold}) trên nhóm dịch vụ lưu lượng cao (\textit{super-services}).
+    \item \textbf{RQ3 --- Hiệu năng công cụ xử lý dữ liệu Lakehouse (đơn vị: lượt thực thi truy vấn cô lập)}: Với cùng đầu vào và kết quả đầu ra đã đối soát tương đương bằng số dòng và tổng kiểm (\textit{checksum}), thời gian khởi tạo, thời gian thực thi ấm, đỉnh bộ nhớ thường trú RSS của toàn cây tiến trình và khả năng mở rộng theo số nhân CPU của \texttt{PySpark 4.1.4}, \texttt{DuckDB 2.0.1} và \texttt{Pandas 2.3.3} biến đổi ra sao khi quy mô dữ liệu tăng từ $10\%$ lên $100\%$?
+\end{enumerate}
 
-Phạm vi là cửa sổ công khai khoảng 12 giờ của Alibaba v2021 và tập phân vùng trace được chọn. Cửa sổ ngắn hạn chế suy luận về chu kỳ nhiều ngày. Dịch vụ có mặt trong đồ thị nhưng thiếu telemetry vẫn đóng góp vào thống kê cấu trúc; những phép đối chiếu với hiệu năng phải công bố mẫu số riêng.
+Phạm vi thực nghiệm của đồ án là xử lý theo lô (\textit{batch processing}), phân tích hồi cứu và đánh giá dự báo ngắn hạn 1 phút trên cửa sổ công khai 12 giờ ($0$--$43.200.000\text{ ms}$) của bộ dữ liệu Alibaba \texttt{cluster-trace-microservices-v2021} kết hợp 200 phân vùng băm theo mã \texttt{traceid} từ bộ \texttt{CASPER Shuffled v2021}~\cite{luo2021,huye2024}. Cửa sổ quan sát 12 giờ giới hạn mọi suy luận trong phạm vi nửa ngày vận hành và không dùng để ngoại suy chu kỳ nhiều ngày hoặc sang hệ thống khác. Các dịch vụ xuất hiện trong đồ thị lời gọi nhưng không có bản ghi telemetry container vẫn được giữ trong thống kê cấu trúc RQ1; mọi phép đối chiếu với hiệu năng runtime và dự báo RQ2 đều báo cáo rõ mẫu số giao cắt riêng. Các bài toán xử lý luồng thời gian thực, lập lịch di chuyển container, suy luận nhân quả bằng can thiệp sự cố và mô hình học sâu đồ thị (\texttt{BiLSTM}, \texttt{GAT}) nằm ngoài phạm vi đề tài.
 
 \chapter{Dữ liệu và kiến trúc Lakehouse}
-\section{Nguồn và đơn vị đo}
+
+\section{Nguồn dữ liệu, đơn vị đo và hợp đồng lược đồ thực chứng}
+Bộ dữ liệu \texttt{cluster-trace-microservices-v2021} gồm bốn nhóm bảng phản ánh ba lớp thực thể vận hành (máy chủ vật lý, container dịch vụ và sự kiện lời gọi phân tán). Bảng~\ref{tab:data_sources} tóm tắt độ phân giải thời gian và ý nghĩa vật lý của từng bản ghi đã được kiểm chứng trực tiếp trên tệp CSV thực tế.
+
+\begin{table}[htbp]
+\centering
+\caption{Bốn nguồn dữ liệu đầu vào và độ phân giải đo lường thực chứng.}
+\label{tab:data_sources}
 \begin{tabularx}{\linewidth}{@{}l l X@{}}
 \toprule
-Nguồn & Độ phân giải & Một bản ghi biểu diễn gì?\\
+Nguồn dữ liệu & Độ phân giải & Ý nghĩa một bản ghi và đặc điểm lược đồ CSV thực tế \\
 \midrule
-Node & 30 giây & Mức sử dụng CPU và bộ nhớ của một host.\\
-MSResource & 30 giây & Mức sử dụng tài nguyên của một container cùng định danh host.\\
-MSRTQps & 60 giây & Một chỉ số của container; MCR đo lời gọi/giây, RT đo mili giây.\\
-CASPER Shuffled & Sự kiện & Một quan sát lời gọi, gồm trace, đường dẫn RPC, hai đầu dịch vụ và giao thức.\\
+\texttt{Node} & 30 giây & Mức sử dụng CPU và bộ nhớ chuẩn hóa $[0,1]$ của một máy chủ (\texttt{nodeid}); tệp OSS có cột chỉ mục vô danh ở đầu dòng. \\
+\texttt{MSResource} & 30 giây & Mức sử dụng CPU/bộ nhớ theo quota của một container (\texttt{msinstanceid}) kèm ánh xạ dịch vụ (\texttt{msname}) và máy chủ (\texttt{nodeid}); cột \texttt{timestamp} nằm ở cuối dòng CSV (nhịp thực tế 30s, khác mô tả 60s trong tài liệu giới thiệu ban đầu). \\
+\texttt{MSRTQps} & 60 giây & Một chỉ số hiệu năng dạng dài (\texttt{metric}, \texttt{value}) của container trong phút; nhóm \texttt{*\_MCR} đo tốc độ lời gọi/giây, nhóm \texttt{*\_RT} đo thời gian đáp ứng trung bình (ms) trên 10 giá trị liệt kê. \\
+\texttt{CASPER Shuffled} & Sự kiện (ms) & Một quan sát lời gọi thuộc mẫu $\approx 0{,}5\%$ trace~\cite{luo2021,huye2024}, gồm đúng 8 cột bắt đầu trực tiếp bằng \texttt{traceid} (\texttt{traceid, timestamp, rpcid, um, rpctype, dm, interface, rt}), không có cột chỉ mục vô danh đầu dòng. \\
 \bottomrule
 \end{tabularx}
+\end{table}
 
-Ba bảng telemetry đến từ Alibaba OSS với 38 gói nén. Phần lời gọi sử dụng 200 phân vùng của bản CASPER Shuffled v2021. Cách phân vùng theo mã trace giữ các dòng cùng trace trong một tệp và cho phép kiểm tra quan hệ cha--con. Tệp OSS có cột chỉ mục vô danh ở đầu; cột đầu của tệp CASPER là mã trace. Hai hợp đồng đọc riêng giúp bảo toàn định danh khi chuyển đổi.
+Ba bảng telemetry (\texttt{Node\_0}, \texttt{MSResource\_0..11}, \texttt{MSRTQps\_0..24}) được tiếp nhận trọn vẹn cửa sổ 12 giờ từ kho Alibaba OSS qua 38 gói nén. Phần dữ liệu lời gọi sử dụng 200 phân vùng xác định (hạt giống cố định \texttt{seed = 1217}) từ bộ \texttt{CASPER Shuffled v2021} (\texttt{doi:10.7910/DVN/RXIC9Z})~\cite{huye2024}. Khác với các tệp \texttt{MSCallGraph} gốc trên OSS cắt theo lát thời gian 5 phút khiến một trace bị xé lẻ qua nhiều tệp, cách phân vùng theo hàm băm của \texttt{traceid} trong CASPER gom toàn bộ quan sát của cùng một trace về duy nhất một phân vùng, cho phép kiểm toán chính xác quan hệ cha--con theo đường dẫn \texttt{rpcid}. Việc tách riêng hai hợp đồng đọc CSV ở tầng tiếp nhận---ghi nhận \texttt{source\_row\_offset} trước khi loại bỏ cột chỉ mục đầu dòng đối với 38 gói OSS, nhưng giữ nguyên cột đầu \texttt{traceid} đối với 200 tệp CASPER 8 cột---ngăn chặn lỗi cắt mất mã định danh trace.
 
-\section{Từ dữ liệu nguồn đến bảng phân tích}
-Bronze chuyển dữ liệu sang Parquet nén Zstandard. Tên tệp nguồn, SHA-256 và vị trí dòng cho phép truy ngược một quan sát. Silver dùng Spark để chuẩn hóa telemetry và ghi bảng Iceberg qua REST Catalog, với MinIO làm kho đối tượng. Hai quan sát 30 giây được gom theo phút trước khi ghép với MSRTQps. Cờ về cửa sổ thiếu quan sát và giá trị đo thiếu cho phép đánh giá độ phủ. DuckDB xử lý lời gọi theo phân vùng, phân biệt quan sát hai phía và kiểm tra tính liên thông của trace. Thiếu quan hệ cha--con có thể làm độ sâu quan sát nhỏ đi.
+\section{Ranh giới kiến trúc Single-Host Hybrid Data Lakehouse}
+Hình~\ref{fig:pipeline} trình bày luồng xử lý Medallion ba tầng (Bronze--Silver--Gold) và ba nhánh thực nghiệm RQ1--RQ3. Thay vì giả định cụm máy chủ phân tán quy mô lớn, hệ thống được thiết kế theo kiến trúc \textit{Single-Host Hybrid Data Lakehouse} đóng gói trong Docker Compose trên Linux/WSL2 (OpenJDK~17, toàn bộ vùng lưu trữ gắn qua biến môi trường \texttt{IE212\_DOCKER\_DATA\_DIR} sang phân vùng dữ liệu độc lập):
+\begin{itemize}
+    \item \textbf{Tầng Bronze (tiếp nhận bất biến và truy nguyên nguồn)}: Chuyển đổi luồng dữ liệu nén từ OSS và CASPER sang định dạng cột \texttt{Parquet} nén \texttt{Zstandard} (\texttt{ZSTD}) trên kho đối tượng \texttt{MinIO}, gắn kèm siêu dữ liệu truy nguyên trên từng bản ghi gồm tên tệp nguồn (\texttt{source\_file}), vị trí dòng gốc (\texttt{source\_row\_offset}) và mã băm \texttt{SHA-256} (\path{artifacts/manifest/bronze_manifest.json}, 238 mục kiểm kê).
+    \item \textbf{Tầng Silver --- Phân định rạch ròi 8 bảng Iceberg REST và nhánh Parquet lời gọi}: \texttt{Apache Iceberg REST Catalog} kết hợp kho đối tượng \texttt{MinIO} quản lý đúng \textbf{8 bảng telemetry tầng Silver} thông qua \texttt{PySpark 4.1.4}, bao gồm ba bảng chuẩn hóa (\texttt{node}, \texttt{ms\_resource}, \texttt{ms\_rt\_qps}), ba bảng cách ly bản ghi vi phạm tương ứng (\texttt{node\_quarantine}, \texttt{ms\_resource\_quarantine}, \texttt{ms\_rt\_qps\_quarantine}) và hai bảng chiếu đồng bộ về lưới phút 60 giây (\texttt{node\_minute}, \texttt{ms\_resource\_minute}) bằng quy tắc $\lfloor \text{timestamp} / 60\,000 \rfloor \times 60\,000$. Cờ chất lượng cửa sổ và giá trị khuyết được bảo toàn để tính độ phủ phép ghép. Đối với 200 phân vùng lời gọi CASPER, hệ thống không ghi vào bảng Iceberg mà sử dụng \texttt{DuckDB 2.0.1} để quét và sắp xếp out-of-core từng phân vùng theo \texttt{traceid}, sau đó chuyển qua mô-đun luồng \textbf{\texttt{Python/PyArrow}} (\path{src/ie212/silver/calls.py} và \path{src/ie212/silver/traces.py}) để thực thi quy tắc phân loại 6 kiểu giao tiếp (\texttt{rpc}, \texttt{http}, \texttt{mc}, \texttt{db}, \texttt{mq}, \texttt{userDefined}), ghép cặp hai phía caller/callee, cô lập thời lượng \texttt{mq} âm và kiểm tra tính liên thông cây gọi theo tinh thần Casper~\cite{huye2024}, xuất trực tiếp thành các bản chụp \textbf{\texttt{ZSTD Parquet snapshot}} (\texttt{calls\_canonical}, \texttt{calls\_ambiguous}, \texttt{trace\_validation}).
+    \item \textbf{Tầng Gold và các nhánh phân tích out-of-core trên ZSTD Parquet snapshot}: Toàn bộ bước tổng hợp tầng Gold bằng \texttt{DuckDB 2.0.1} SQL out-of-core (\path{src/ie212/gold/sql_pipeline.py}, sinh \texttt{trace\_stats}, \texttt{service\_edges}, bảng chỉ mục dịch vụ--phút, nhãn độ trễ và chỉ báo đồng trú), các bước mô hình hóa RQ1--RQ2 cũng như bộ kiểm chuẩn cô lập tiến trình con RQ3 đều đọc và ghi trực tiếp trên các bản chụp \texttt{Parquet} nén \texttt{ZSTD} đã đối soát tổng kiểm với dữ liệu nguồn. Đối với tài nguyên đồng trú trên máy chủ, hệ thống gom tổng mức sử dụng CPU và bộ nhớ của các container thuộc \textit{những dịch vụ khác} cùng \texttt{nodeid} trong cùng phút; do CPU máy chủ lấy toàn bộ máy vật lý làm mẫu số còn CPU container chuẩn hóa theo hạn ngạch (\textit{quota}) riêng của từng container (Alibaba Issue~\#119), hệ thống cấm tuyệt đối phép trừ trực tiếp \texttt{node\_cpu - sum(container\_cpu)}.
+    \item \textbf{Tách biệt môi trường phát triển và môi trường thực thi 12 giờ}: Máy phát triển cục bộ (8~GB RAM, Python~3.12, Java~1.8) đảm nhiệm kiểm thử đơn vị, kiểm thử đầu--cuối trên tập mẫu tổng hợp ($324$ bài kiểm thử đạt, $4$ bài kiểm thử PySpark cục bộ tự động bỏ qua sạch trên Java~1.8) và vận hành giao diện Streamlit ngoại tuyến; máy thực thi chính (15,39~GiB RAM vật lý, 8 luồng xử lý logic, Docker Linux OpenJDK~17) thực thi trọn vẹn pipeline 12 giờ.
+\end{itemize}
 
-Gold tạo thống kê trace, cạnh giữa dịch vụ và bảng dịch vụ--phút. Cạnh mang số lời gọi quan sát được. Với tài nguyên đồng trú, nhóm tổng hợp số đo các container khác cùng host. CPU host lấy toàn máy làm mẫu số, còn CPU container tính theo quota; phép trừ trực tiếp giữa hai tỷ lệ sẽ trộn hai thang đo.
+\begin{figure}[htbp]
+    \centering
+    \IfFileExists{../reports/figures/pipeline.png}{
+        \includegraphics[width=0.96\linewidth]{../reports/figures/pipeline.png}
+    }{
+        \fbox{\parbox{0.92\linewidth}{\centering\vspace{0.8em}
+        Thiếu tệp \path{reports/figures/pipeline.png}.\vspace{0.8em}}}
+    }
+    \caption{Kiến trúc Single-Host Hybrid Data Lakehouse ba tầng và luồng thực nghiệm RQ1--RQ3.}
+    \label{fig:pipeline}
+\end{figure}
 
-\section{Bằng chứng nghiệm thu mẫu}
-Lượt Silver \texttt{t10\_20261125T190326Z} đọc 275.356 dòng Node, 2.023.518 dòng MSResource và 5.790.196 dòng MSRTQps. Trong 1.058.011 khóa container--phút của phép ghép chỉ số với tài nguyên, 187 khóa thiếu bản ghi tài nguyên. Phép ghép trái giữ đủ 1.058.011 khóa, tương ứng hệ số nhân 1,0. Các số này mô tả ba tệp phát triển trong khoảng 0--600.000 ms. Biên bản và phép đối soát độc lập được lưu tại \path{reports/data_quality/t10_silver_acceptance.json}.
+\section{Kiểm toán dữ liệu mẫu (T06, T10) và chất lượng dữ liệu toàn phần 12 giờ (T16)}
+Trước khi mở rộng lên toàn bộ cửa sổ 12 giờ, hệ thống thực hiện kiểm toán thực chứng trên $10.532.550$ dòng dữ liệu mẫu đại diện (T06, \path{reports/data_quality/t06_sample_profile.md}) và nghiệm thu tầng Silver trên lát cắt 10 phút đầu \texttt{t10\_20261125T190326Z} ($0$--$600.000\text{ ms}$, \path{reports/data_quality/t10_silver_acceptance.json}), tổng hợp tại Bảng~\ref{tab:t06_audit}. Trong bảng \texttt{MSRTQps}, khảo sát T06 phát hiện $246.620$ cặp quan sát container--phút có giá trị \texttt{HTTP\_MCR == HTTP\_RT} (khớp ghi nhận lỗi đo lường tại Alibaba Issue~\#120~\cite{luo2021}). Do đó, tầng Silver (\path{src/ie212/silver/metrics.py}) gắn cờ \texttt{http\_metric\_suspect = true} cho toàn bộ họ chỉ số \texttt{HTTP\_MCR}/\texttt{HTTP\_RT} và chỉ sử dụng cặp \texttt{providerRPC\_RT}, \texttt{providerRPC\_MCR} cho bài toán dự báo chính. Trên $1.058.011$ khóa container--phút của lượt nghiệm thu T10, chỉ có $187$ khóa thiếu bản ghi tài nguyên; phép kết nối trái bảo toàn đúng $1.058.011$ khóa (độ phủ $99{,}98\%$, hệ số nhân bản dòng bằng $1{,}0$) với $0$ bản ghi rơi vào bảng cách ly.
+
+\begin{table}[htbp]
+\centering
+\caption{Kết quả kiểm toán dữ liệu mẫu thực chứng (T06) và nghiệm thu tầng Silver (T10).}
+\label{tab:t06_audit}
+\begin{tabularx}{\linewidth}{@{}l r X@{}}
+\toprule
+Thành phần / Kiểm tra & Số quan sát & Phát hiện thực chứng \& Quy tắc xử lý trong pipeline \\
+\midrule
+\texttt{Node} OSS (nhịp 30s) & 275.356 dòng & Gom bước thời gian 30s $\to$ 60s thành 144.234 khóa \texttt{(nodeid, minute\_ts)} duy nhất ở T10. \\
+\texttt{MSResource} (nhịp 30s) & 2.023.518 dòng & Cột \texttt{timestamp} cuối dòng; gom 30s $\to$ 60s thành 1.059.938 khóa container--phút, khớp host \texttt{Node} đạt $100\%$. \\
+\texttt{MSRTQps} (nhịp 60s) & 5.790.196 dòng & Phát hiện 246.620 cặp \texttt{HTTP\_MCR == HTTP\_RT} (Issue~\#120); gắn cờ \texttt{http\_metric\_suspect = true} và tách khỏi nhãn RPC. \\
+\texttt{CASPER} (5 phân vùng mẫu) & 2.443.480 dòng & 51.956 trace (8 cột bắt đầu bằng \texttt{traceid})~\cite{huye2024}; 1.339.578 dòng rỗng \texttt{interface} khớp tổng lời gọi \texttt{mc + db + mq + userDefined}. \\
+Độ trễ \texttt{mq} âm & 37.288 / 81.659 & Chiếm $45{,}66\%$ lời gọi \texttt{mq} do bất đồng bộ hàng đợi và lệch pha đồng hồ; gắn cờ loại khỏi tổng hợp thời lượng hai chiều. \\
+Nghiệm thu Silver T10 & 1.058.011 khóa & $0$ bản ghi cách ly (\texttt{quarantine = 0}); khớp tài nguyên đạt $1.057.824 / 1.058.011$ ($99{,}98\%$, thiếu 187 khóa), hệ số nhân dòng $1{,}0$. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Khi thực thi trên toàn bộ cửa sổ 12 giờ (\texttt{scope\_note = full\_12h\_production}, biên bản \path{reports/data_quality/data_quality_v1.md}), nhánh chuẩn hóa lời gọi xử lý $99.716.385$ bản ghi thô từ 200 phân vùng CASPER trên khoảng thời gian $33\text{ ms}$ đến $43.200.000\text{ ms}$. Sau khi gộp $9.064.512$ bản sao trùng khớp hoàn toàn thành $75.789.040$ nhóm ứng viên \texttt{(traceid, rpcid)}, thuật toán thu được \textbf{$70.367.228$ lời gọi chính tắc} (\texttt{calls\_canonical}, đạt độ phủ nhóm $92{,}85\%$), trong đó có $5.724.607$ lời gọi ghép cặp thành công hai phía caller--callee và $1.661.443$ lời gọi được khôi phục đầu mút không mơ hồ từ phía đối ứng. Phần bị cô lập sang \texttt{calls\_ambiguous} gồm $14.560.038$ dòng thuộc $5.421.812$ nhóm ($7{,}15\%$), chủ yếu do xung đột tên hàm giao diện \texttt{interface\_conflict} ($2.239.454$ nhóm), bội số quan sát vượt quá hai phía \texttt{multiplicity\_gt\_2} ($1.628.014$ nhóm), lặp phi hai phía \texttt{non\_two\_sided\_multiplicity} ($729.575$ nhóm) và xung đột kiểu giao thức \texttt{rpctype\_conflict} ($466.137$ nhóm). Trong tập lời gọi chính tắc, $13{,}50\%$ ($9.500.592$ lời gọi) mang đầu mút sentinel (\texttt{(?)}, chuỗi rỗng hoặc \texttt{NAN}), $8{,}64\%$ ($6.083.161$ lời gọi) là cạnh tự gọi (\textit{self-loop}) và $1{,}97\%$ ($1.384.448$ lời gọi) mang thời lượng không hợp lệ.
+
+Ở cấp độ cây gọi (T14), trong tổng số $2.082.546$ trace, chỉ có $279.747$ trace ($13{,}43\%$) hoàn chỉnh về mặt cấu trúc liên thông gốc--lá (\texttt{is\_structurally\_complete}), trong khi $1.802.799$ trace ($86{,}57\%$) thiếu nút cha theo tiền tố \texttt{rpcid} ($1.765.933$ trace), thiếu nút gốc \texttt{rpcid = 0} ($1.184.858$ trace), còn nhóm \texttt{rpcid} mơ hồ chưa giải quyết ($741.183$ trace) hoặc không còn lời gọi chính tắc ($2.859$ trace, làm tập trace đưa vào thống kê Gold còn $2.079.687$ trace). Có $640.460$ trace ($30{,}75\%$) xuất hiện bất nhất đầu mút giữa đích của lời gọi cha và nguồn của lời gọi con, và $1.947.807$ trace ($93{,}53\%$) chứa ít nhất một đầu mút sentinel, dẫn đến tỷ lệ trace sạch tuyệt đối (\texttt{clean\_traces}: liên thông hoàn chỉnh, không lệch đầu mút, không có sentinel) bằng $0{,}00\%$ ($0 / 2.082.546$). Về độ phủ liên nguồn, toàn bộ cửa sổ 12 giờ ghi nhận $12.662$ dịch vụ định danh trong đồ thị lời gọi và $1.303$ dịch vụ phi trạng thái có chuỗi đo trong bảng chỉ số hiệu năng; phần giao cắt đạt $1.049$ dịch vụ, tương ứng $80{,}51\%$ tập dịch vụ có telemetry nhưng chỉ chiếm $8{,}28\%$ tập đỉnh đồ thị do các thành phần cơ sở dữ liệu, bộ nhớ đệm và dịch vụ ngoại vi không xuất telemetry container trong cùng bảng~\cite{luo2021}.
 
 \chapter{Phương pháp thực nghiệm}
-\section{RQ1: Từ trace đến dịch vụ}
-Ở cấp trace, nhóm xét kích thước, độ sâu và tỷ lệ giao thức theo độ sâu. Với kích thước nguyên, nhóm so sánh Burr XII với log-normal, mũ và power law trên cùng miền cắt tại phân vị 99. Việc cắt đuôi làm thay đổi đối tượng ước lượng, do đó kết quả khớp chỉ mô tả miền giữ lại. Ở cấp dịch vụ, nhóm dựng đồ thị có hướng từ caller đến callee, bỏ cạnh tự nối khi tính centrality. Bậc vào và bậc ra đếm láng giềng; PageRank có trọng số phản ánh phân bố lời gọi; betweenness xấp xỉ vai trò trung gian; k-core trên hình chiếu vô hướng mô tả lõi liên kết. Đồ thị đủ và biến thể bỏ callee stateful cho biết thứ hạng nhạy đến đâu với cách chọn cạnh.
 
-Mỗi dịch vụ xuất hiện một lần trong phép ghép centrality với telemetry tổng hợp theo dịch vụ. Nhóm báo độ phủ từ cả hai phía, so sánh các tầng PageRank, tính tương quan hạng Spearman và hiệu chỉnh Holm cho nhiều phép thử. Cùng biến động về tải, CPU và RT có thể xuất phát từ loại dịch vụ hoặc vị trí triển khai. Dữ liệu quan sát chỉ cho phép diễn giải liên hệ.
+\section{RQ1: Phân tích cấu trúc cây gọi, khớp phân phối rời rạc và trung tâm mạng}
+Ở cấp từng trace trên bảng Gold \texttt{trace\_stats}, nhóm tách biệt hai thước đo kích thước (số lời gọi chính tắc \texttt{call\_count} và số dịch vụ phân biệt \texttt{unique\_service\_count}), độ sâu hữu hiệu (\texttt{max\_depth}) và tỷ trọng giao thức theo tầng độ sâu (đối chiếu Hình~3 và Hình~8b của Luo và cộng sự~\cite{luo2021}). Vì số dịch vụ phân biệt $K \in \{1, 2, \dots\}$ là biến ngẫu nhiên nguyên dương có tỷ trọng lớn tập trung ở các giá trị nhỏ, việc khớp hàm mật độ liên tục trực tiếp sẽ gây sai lệch chuẩn hóa gần biên $K=1$. Nhóm ước lượng hợp lý cực đại rời rạc (\textit{discrete integer-grid MLE}) chuẩn hóa tường minh trên miền cắt đuôi tại phân vị $99\%$ $\{1, \dots, K_{0.99}\}$:
+\begin{equation}
+    P(K = k \mid \theta) = \frac{F_\theta(k + 0{,}5) - F_\theta(\max(k - 0{,}5,\, 0))}{\sum_{j=1}^{K_{0.99}} \left[F_\theta(j + 0{,}5) - F_\theta(\max(j - 0{,}5,\, 0))\right]}, \qquad k \in \{1, \dots, K_{0.99}\},
+    \label{eq:rq1_discrete_pmf}
+\end{equation}
+so sánh bốn họ phân phối ứng viên gồm \texttt{Burr Type XII} (tối ưu đa điểm khởi tạo cho ba tham số $c, k, \lambda$), \texttt{LogNormal}, \texttt{Exponential} và \texttt{Discrete Power-Law} ($P(K=k) \propto k^{-\alpha}$) qua Log-Likelihood, chỉ tiêu $\mathrm{AIC}$ và khoảng cách Kolmogorov--Smirnov rời rạc. Việc cắt đuôi tại $K_{0.99}$ tuân thủ quy trình Hình~3a của bài báo gốc~\cite{luo2021}, nên mô hình khớp chỉ mô tả miền $99\%$ trace giữ lại.
 
-\section{RQ2: Nhãn, thời điểm và phép so sánh}
-Với dịch vụ \(s\) tại phút \(u=t+1\), gọi \(q_i\) là provider RPC MCR và \(r_i\) là provider RPC RT của container \(i\). Nhãn là \(\sum_i q_i r_i/\sum_i q_i\) trên các cặp số đo hợp lệ, khi tổng trọng số dương và độ phủ container đạt ít nhất 80\%. Nhãn thiếu ở đúng phút kế tiếp được giữ thiếu. Cách tính này cho container phục vụ nhiều yêu cầu trọng số lớn hơn khi lấy trung bình.
+Ở cấp dịch vụ trên snapshot mô tả toàn kỳ \texttt{descriptive\_full\_window}, đồ thị có hướng $G = (V, E)$ đặt mỗi dịch vụ hợp lệ làm một đỉnh và cạnh $u \to v$ mang trọng số tổng số lời gọi chính tắc quan sát được (\texttt{observed\_call\_count}); mọi cạnh tự nối ($u = v$) được loại bỏ trước khi tính độ đo cấu trúc nhưng vẫn giữ các đỉnh cô lập sau khi bỏ tự nối. Bốn nhóm độ đo trung tâm được tính bằng thư viện \texttt{NetworKit 11.3}: (1) bậc vào/ra (\texttt{in\_degree}, \texttt{out\_degree}, kèm đối chiếu 4 đường phân bố bậc gộp toàn đồ thị và bậc trong từng trace theo Hình~4 của Luo~\cite{luo2021}); (2) \texttt{PageRank} có trọng số cạnh với hệ số tắt dần $0{,}85$, sai số hội tụ $10^{-6}$ và cơ chế phân phối lại khối lượng xác suất tại nút chìm (\texttt{SinkHandling.DistributeSinks}); (3) \texttt{EstimateBetweenness} chuẩn hóa không trọng số sử dụng $256$ đỉnh chốt (\texttt{seed = 1217}); và (4) phân rã lõi \texttt{CoreDecomposition} (\texttt{K-core}) trên hình chiếu vô hướng đơn. Độ nhạy kết quả được kiểm tra trên ba chiều: loại bỏ các nút nhận lưu trữ trạng thái \texttt{db}/\texttt{mc} (\texttt{full\_graph} so với \texttt{stateless\_only}), phân tầng độ hoàn chỉnh trace (\texttt{all\_traces}, \texttt{structurally\_complete}, \texttt{clean\_traces}) và đường hội tụ theo $25\%, 50\%, 75\%, 100\%$ số phân vùng CASPER. Trong phép đối chiếu phi nhân quả với hiệu năng runtime (T36), mỗi dịch vụ thuộc tập giao cắt xuất hiện đúng một lần với giá trị trung bình theo thời gian của lưu lượng RPC, độ trễ, CPU và bộ nhớ; hệ thống báo cáo độ phủ từ cả hai phía, so sánh ba phân tầng PageRank ($10\%$ đầu, $40\%$ giữa, $50\%$ cuối) và kiểm định tương quan hạng Spearman hiệu chỉnh bội \texttt{Holm--Bonferroni}.
 
-Nhóm chia theo thời gian của nhãn với tỷ lệ 70/15/15 cho huấn luyện, xác thực và kiểm thử. Đặc trưng chỉ sử dụng quan sát sẵn có ở thời điểm dự báo. Năm cấu hình lần lượt xét lịch sử telemetry, định danh dịch vụ, cấu trúc đồ thị, đồ thị cập nhật theo thời gian và thông tin đồng trú. Persistence và trung bình trượt làm mốc cho Ridge và LightGBM. Cổng T45a kiểm tra quan hệ thời gian ở Gold; T45b kiểm tra cùng tập khóa kiểm thử giữa các cấu hình. MAE gộp cho mỗi dòng trọng số bằng nhau, còn MAE trung bình theo dịch vụ giúp nhận ra sai số ở những dịch vụ xuất hiện ít. So sánh cặp dùng Wilcoxon hiệu chỉnh Holm và bootstrap theo khối 15 phút để giữ một phần phụ thuộc thời gian.
+\section{RQ2: Thiết kế dự báo nhân quả, thang đặc trưng năm bậc và mở rộng có điều kiện}
+Tại mỗi dịch vụ $s$ và phút gốc dự báo $t$, nhãn mục tiêu là độ trễ trung bình phía cung cấp của kênh RPC ở đúng phút kế tiếp $u = t + 1$ ($\Delta t = 60\,000\text{ ms}$), gia quyền theo lưu lượng \texttt{providerRPC\_MCR} của các container có cặp số đo hợp lệ khi tổng lưu lượng dương và độ phủ container hợp lệ đạt tối thiểu $80\%$. Phút kế tiếp bị khuyết dữ liệu được giữ trống thay vì điền $0$ hoặc trượt sang bản ghi sau khoảng trống. Trục thời gian của nhãn được chia toàn cục theo thứ tự thời gian tỷ lệ $70\% / 15\% / 15\%$ thành các tập \texttt{train}, \texttt{validation} và \texttt{test} sau khi tách giai đoạn khởi động đồ thị (\textit{warm-up} 180 phút đầu).
 
-\section{RQ3: Chi phí thực thi trên máy Vy}
-Ba tác vụ là tổng hợp telemetry, ghép chỉ số với tài nguyên và host, và tổng hợp cạnh. Mỗi tổ hợp engine, tác vụ, tỷ lệ dữ liệu và số lõi chạy trong tiến trình riêng. Nhóm đối chiếu số dòng và checksum trước khi diễn giải tốc độ. Các mức dữ liệu là 10, 25, 50 và 100\%. Thời gian khởi tạo được ghi riêng với thời gian thực thi sau warm-up; bộ nhớ là RSS cực đại của cây tiến trình, gồm cả JVM của Spark. Phép quét 1, 2, 4 và 8 lõi mô tả khả năng mở rộng trên cấu hình Docker/WSL2 của máy Vy. Một ô hết bộ nhớ hoặc quá hạn là kết quả về giới hạn thực thi và cần được giữ trong bảng.
+Để cô lập đóng góp thực chất của từng nhóm thông tin, năm cấu hình đặc trưng lồng nhau $A \subset A_{\text{id}} \subset B \subset B_{\text{dynamic}} \subset C$ được trích xuất chỉ từ dữ liệu quan sát đến phút $t$:
+\begin{itemize}
+    \item \textbf{Bậc $A$} ($47$ đặc trưng): Chuỗi lịch sử nội tại của dịch vụ (độ trễ, lưu lượng RPC, số container, CPU/bộ nhớ container, các độ trễ điểm $1\dots 15$ phút, cửa sổ trượt nhân quả \texttt{RANGE} $5/15/30$ phút, sai phân 1 phút và pha thời gian lượng giác).
+    \item \textbf{Bậc $A_{\text{id}}$} ($52$ đặc trưng): Kế thừa $A$, bổ sung mã định danh tĩnh \texttt{service\_id\_code} (ánh xạ chỉ trên \texttt{train}; dịch vụ chưa gặp gán $-1$) và bốn thống kê tiên nghiệm tính duy nhất trên tập \texttt{train} (\texttt{train\_service\_mean\_rt}, \texttt{std\_rt}, \texttt{mean\_mcr}, \texttt{p50\_rt}).
+    \item \textbf{Bậc $B$} ($60$ đặc trưng): Kế thừa trực tiếp $A_{\text{id}}$ (\texttt{B.extends = A\_id}) và ghép các chỉ số vị trí cấu trúc \texttt{NetworKit} (\texttt{in\_degree}, \texttt{out\_degree}, \texttt{total\_degree}, \texttt{undirected\_degree}, \texttt{pagerank} phân phối nút chìm, \texttt{approx\_\allowbreak betweenness}, \texttt{kcore} cùng cờ \texttt{is\_unseen\_\allowbreak in\_graph}) tính sẵn trên \textbf{đồ thị nhân quả tiền-$t$ mở rộng mỗi 60 phút} (\texttt{expanding}), chỉ sử dụng các lời gọi có $\text{timestamp\_ms} < \text{cutoff}_k \le t$ và khóa trần cập nhật tại biên cuối tập huấn luyện (\texttt{train\_end\_minute}).
+    \item \textbf{Bậc $B_{\text{dynamic}}$} ($67$ đặc trưng): Khác với bậc $B$ biểu diễn vị trí topo tích lũy tiền-$t$, bậc $B_{\text{dynamic}}$ bổ sung \textbf{tín hiệu lan truyền trạng thái telemetry động 1-hop ngay tại phút $t$} dọc theo tập cạnh nhân quả tiền-$t$, gồm tổng tải có trọng số từ các caller thượng nguồn (\texttt{upstream\_weighted\_mcr\_t}, biến thiên 1 phút, số caller hoạt động) và áp lực độ trễ từ các callee hạ nguồn (\texttt{downstream\_weighted\_rt\_t}, biến thiên 1 phút, điểm chuẩn hóa cực đại \texttt{downstream\_max\_rt\_zscore} theo tham số \texttt{train}, số callee hoạt động).
+    \item \textbf{Bậc $C$} ($76$ đặc trưng): Kế thừa $B_{\text{dynamic}}$, bổ sung số máy chủ triển khai, mức sử dụng CPU/bộ nhớ máy chủ gia quyền theo container và hoạt động đồng trú thực tế từ các container thuộc \textit{dịch vụ khác} trên cùng máy chủ tại phút $t$ (\texttt{coloc\_\allowbreak other\_\allowbreak cpu\_sum}, \texttt{coloc\_\allowbreak other\_\allowbreak mem\_sum}, \texttt{coloc\_other\_\allowbreak container\_count}, \texttt{coloc\_other\_\allowbreak service\_count}, cùng trung bình trượt 5 phút).
+\end{itemize}
 
-\paragraph{Nguồn dữ liệu và hợp đồng tái lập.}
-\href{https://github.com/alibaba/clusterdata/tree/master/cluster-trace-microservices-v2021}{Alibaba Cluster Trace v2021};
-\href{https://doi.org/10.7910/DVN/RXIC9Z}{CASPER Shuffled v2021}.
-Từ điển dữ liệu của nhóm ghi các khóa ghép (\path{docs/data_dictionary.md}). Quy tắc chia thời gian nằm trong \path{docs/split_cohort.md}; cách đo tài nguyên nằm trong \path{docs/benchmark_design.md}.
-\chapter{Cấu trúc phụ thuộc và dịch vụ trọng yếu}
-\section{Mức độ ghi nhận một trace}
-Trong 200 phân vùng CASPER của lượt 12H, Bronze có 99.716.385 bản ghi với 2.082.546 mã trace phân biệt. Mọi bản ghi đều có mã trace hợp lệ theo quy tắc loại giá trị rỗng và sentinel. Số trace xuất hiện ở nhiều phân vùng bằng 0. Như vậy nhóm có thể gom toàn bộ quan sát của mỗi trace trong cohort này ngay tại một phân vùng; tính liên thông của các đường gọi bên trong trace vẫn cần kiểm tra ở Silver.
+Hai đường cơ sở phi tham số (\texttt{Persistence}, \texttt{MovingAverage} $5/15/30$ phút) làm mốc đối sánh cho \texttt{Ridge} và \texttt{Global LightGBM} trên cùng tập mẫu giao cắt (\textit{Common Cohort}), được kiểm soát tự động bởi hai cổng chống rò rỉ \textbf{Stage Gate T45a} (ở tầng Gold) và \textbf{Stage Gate T45b} (đồng nhất khóa kiểm thử giữa các mô hình và bậc đặc trưng). Phép kiểm định nâng bậc kết hợp kiểm định cặp dấu hạng \texttt{Wilcoxon signed-rank} theo dịch vụ có hiệu chỉnh \texttt{Holm--Bonferroni} với khoảng tin cậy $95\%$ \texttt{Moving-Block Bootstrap} khối 15 phút. Bên cạnh mục tiêu chính là độ trễ trung bình, nhánh mở rộng có điều kiện (\texttt{T39}) ước lượng độ trễ phân vị $95\%$ trực tiếp từ thời lượng phía nhận (\texttt{callee\_rt\_ms}) của các lời gọi \texttt{rpc} cá thể trong \texttt{calls\_canonical} (không suy diễn từ trung bình phút của container) trên nhóm \textit{super-services} lọc chỉ từ tập \texttt{train} (trung bình $\ge 20$ lời gọi/phút và độ phủ $\ge 50\%$ số phút). Bài toán cảnh báo nhị phân đi kèm được định nghĩa trên ngưỡng vượt độ trễ / vi phạm SLO giả định (\texttt{hypothetical\_slo\_threshold}, cố định tại phân vị $90\%$ của tập \texttt{train}), tuyệt đối không đồng nhất với cam kết SLA vận hành thực tế của Alibaba hay P95 đầu--cuối của người dùng.
 
-\begin{center}
+\section{RQ3: Kiểm chuẩn chi phí thực thi cô lập tiến trình con}
+Ba tác vụ đại diện gồm: (1) tổng hợp chỉ số hiệu năng theo dịch vụ--phút (\texttt{aggregate\_metrics}), (2) căn chỉnh nhịp 30s $\to$ 60s và kết nối ba bảng chỉ số--tài nguyên container--máy chủ (\texttt{join\_metrics\_resources\_host}), và (3) tổng hợp danh sách cạnh đồ thị dịch vụ từ bảng lời gọi chính tắc (\texttt{aggregate\_edges}). Mỗi tổ hợp động cơ (\texttt{PySpark 4.1.4}, \texttt{DuckDB 2.0.1}, \texttt{Pandas 2.3.3}), tác vụ, mức quy mô dữ liệu ($10\%, 25\%, 50\%, 100\%$ cắt đồng bộ theo tiền tố trục phút và tiền tố phân vùng) và số nhân CPU ($1, 2, 4, 8$ nhân trên container Linux 8 luồng logic của máy thực thi chính, trần bộ nhớ $5\text{ GB}$ và giới hạn thời gian $1.800\text{ s}$ mỗi worker) được chạy trong tiến trình con cô lập (\texttt{subprocess.Popen}). Hệ thống kiểm tra khớp số dòng và tổng kiểm số học ($\mathrm{rtol} \le 10^{-6}$) trước khi ghi nhận tốc độ; tách riêng thời gian khởi tạo động cơ ($t_{\text{init}}$) khỏi trung vị/IQR của 3 lượt thực thi ấm ($t_{\text{exec}}$) sau 1 lượt làm nóng; lấy mẫu mỗi $25\text{ ms}$ tổng bộ nhớ RSS của toàn cây tiến trình (bao gồm tiến trình JVM con của Spark); ghi nhận dung lượng tràn đĩa \texttt{spill\_mb} (ghi \texttt{NA} khi động cơ thuần RAM hoặc không phát sinh tệp tràn đo được) và áp trần bảo vệ RSS $1{,}15\times$ ($5.888\text{ MB}$) cho Pandas. Các cấu hình hết bộ nhớ (\texttt{oom}) hoặc vượt thời gian (\texttt{timeout}) được giữ nguyên trong bảng kết quả như bằng chứng thực nghiệm về giới hạn vận hành.
+
+\paragraph{Nguồn dữ liệu và tài liệu hợp đồng tái lập.}
+Dữ liệu gốc: \href{https://github.com/alibaba/clusterdata/tree/master/cluster-trace-microservices-v2021}{Alibaba Cluster Trace v2021}~\cite{luo2021} và \href{https://doi.org/10.7910/DVN/RXIC9Z}{CASPER Shuffled v2021}~\cite{huye2024}. Từ điển lược đồ và khóa kết nối lưu tại \path{docs/data_dictionary.md}; quy tắc chia tập thời gian và lọc Common Cohort lưu tại \path{docs/split_cohort.md}; đặc tả chi tiết giao thức đo kiểm chuẩn RQ3 lưu tại \path{docs/benchmark_design.md}.
+
+\chapter{Cấu trúc phụ thuộc và dịch vụ trọng yếu (RQ1)}
+
+\section{Mức độ ghi nhận một trace ở tầng Bronze}
+Trên 200 phân vùng CASPER của lượt chạy 12 giờ, tầng Bronze tiếp nhận $99.716.385$ bản ghi lời gọi với $2.082.546$ mã \texttt{traceid} hợp lệ phân biệt (sau khi kiểm tra quy tắc loại mã rỗng và sentinel). Số lượng trace xuất hiện vắt qua hai phân vùng trở lên bằng $0$ (\texttt{cross\_partition\_traces = 0}), xác nhận tính toàn vẹn phân hoạch theo mã băm trace để xử lý độc lập từng phân vùng trước khi kiểm tra cấu trúc cây ở tầng Silver.
+
+\begin{table}[htbp]
+\centering
+\caption{Phân bố số bản ghi lời gọi nguồn trên mỗi trace tại tầng Bronze ($2.082.546$ trace).}
+\label{tab:rq1_bronze_profile}
 \begin{tabular}{@{}lrrrr@{}}
 \toprule
-Đại lượng trên 2.082.546 trace & Trung vị & P95 & P99 & Lớn nhất\\
+Đại lượng trên 2.082.546 trace & Trung vị & P95 & P99 & Lớn nhất \\
 \midrule
-Số bản ghi nguồn mỗi trace & 12 & 211 & 456 & 36.026\\
+Số bản ghi nguồn mỗi trace & 12 & 211 & 456 & 36.026 \\
 \bottomrule
 \end{tabular}
-\end{center}
-Ít nhất một nửa số trace có tối đa 12 bản ghi, trong khi phân vị 99 đạt 456, gấp 38 lần trung vị. Một trace lớn nhất tạo ra 36.026 bản ghi. Khoảng cách này giải thích vì sao trung vị và các phân vị cao cần được trình bày song song. Đại lượng ở đây đếm quan sát trước khi ghép hai phía của một RPC; hai phía có thể ghi cùng một lời gọi. Vì vậy số liệu trên đo mật độ ghi nhận, còn phép khớp phân phối kích thước đồ thị phải dùng số liệu Gold. Truy vấn tái lập nằm ở \path{scripts/rq1_bronze_trace_profile.sql}; danh sách phân vùng và dấu kiểm nguồn nằm ở \path{reports/data_quality/t07_sampling_audit.json}.
+\end{table}
+
+Theo Bảng~\ref{tab:rq1_bronze_profile}, một nửa số trace có tối đa $12$ bản ghi nguồn, trong khi phân vị $95\%$ đạt $211$ và phân vị $99\%$ đạt $456$ bản ghi (gấp $38$ lần trung vị); cá biệt trace lớn nhất tạo ra tới $36.026$ bản ghi. Khoảng cách rộng giữa trung vị và đuôi phân phối giải thích vì sao trung vị và các phân vị cao cần được báo cáo song song. Lưu ý rằng thống kê ở tầng Bronze đếm số dòng quan sát thô trước khi ghép cặp hai phía caller--callee của cùng một lời gọi RPC/HTTP; do đó chỉ số này đo mật độ ghi nhận sự kiện, còn phép khớp mô hình xác suất kích thước đồ thị phải thực hiện trên bảng Gold sau chuẩn hóa. Truy vấn tái lập lưu tại \path{scripts/rq1_bronze_trace_profile.sql}, bảng đầu ra tại \path{reports/tables/rq1_bronze_trace_profile.csv} và danh sách kiểm toán phân vùng tại \path{reports/data_quality/t07_sampling_audit.json}.
 
 \section{Hướng của các phụ thuộc quan sát được}
-Gom các cặp caller--callee phân biệt trên toàn bộ cửa sổ, sau khi loại đầu mút thiếu và cạnh tự nối, cho 35.384 cạnh có hướng giữa 12.731 dịch vụ. Trong đó 10.086 dịch vụ chỉ xuất hiện ở đầu nhận (79,2\%), còn 150 chỉ xuất hiện ở đầu gọi (1,2\%). Trung vị bậc vào là 1 và trung vị bậc ra là 0. Ở phân vị 99, hai giá trị tăng lên 20 và 51; cực đại lần lượt là 320 và 474. Như vậy phần lớn dịch vụ trong mẫu chỉ nhận lời gọi, nhưng một số ít caller có tập láng giềng rộng. Một cạnh chỉ được đếm một lần dù xuất hiện ở nhiều trace, nên kết quả này phản ánh độ đa dạng phụ thuộc quan sát được. Tỷ trọng lưu lượng cần đếm số lời gọi sau chuẩn hóa. Các dịch vụ chỉ nhận trong mẫu có thể có cạnh đi ra ngoài phạm vi thu thập.
+Gom các cặp đầu mút \texttt{caller--callee} phân biệt trên toàn bộ cửa sổ ở tầng quan sát trực tiếp (sau khi loại bỏ đầu mút khuyết/sentinel và cạnh tự nối) thu được $35.384$ cạnh có hướng giữa $12.731$ dịch vụ (\path{reports/tables/rq1_observed_dependencies.csv}). Trong tập đỉnh này, có tới $10.086$ dịch vụ chỉ xuất hiện ở vai trò đầu nhận ($79{,}2\%$, bậc ra bằng $0$), trong khi chỉ có $150$ dịch vụ chỉ xuất hiện ở vai trò đầu gọi ($1{,}2\%$, bậc vào bằng $0$). Trung vị bậc vào bằng $1$ và trung vị bậc ra bằng $0$; tuy nhiên tại phân vị $99\%$, bậc vào và bậc ra tăng tương ứng lên $20$ và $51$, với giá trị cực đại đạt $320$ và $474$. Bất đối xứng này phản ánh cấu trúc hình quạt đặc trưng: đa số đỉnh lá trong mẫu là các thành phần lưu trữ (\texttt{db}, \texttt{mc}) hoặc dịch vụ tra cứu chỉ nhận yêu cầu, trong khi một nhóm nhỏ dịch vụ điều phối (\textit{orchestrator} / \textit{frontend}) gọi tới hàng trăm dịch vụ hạ nguồn. Vì mỗi cặp phụ thuộc chỉ đếm một lần bất kể tần suất lặp lại qua nhiều trace, đồ thị Gold ở mục sau tiếp tục gắn trọng số số lời gọi sau chuẩn hóa và tách riêng biến thể loại bỏ nút nhận có trạng thái.
 
-Bảng \path{reports/tables/rq1_observed_dependencies.csv} và truy vấn cùng tên trong \path{scripts/} dùng tất cả các đỉnh, kể cả đỉnh có bậc bằng 0 ở một chiều. Đây là đồ thị trực tiếp từ các đầu mút Bronze. Đồ thị Gold còn áp dụng quy tắc chuẩn hóa lời gọi và cho phép kiểm tra độ nhạy khi loại callee stateful.
+\section{Đối chiếu cấu trúc với các nghiên cứu liên quan}
+\textbf{Kích thước, độ sâu và phân rã giao thức.} Luo và cộng sự~\cite{luo2021} khảo sát bảy ngày vận hành toàn cụm Alibaba và ghi nhận hiện tượng đuôi nặng của kích thước call-graph cùng sự phân tầng giao thức rõ rệt giữa tầng biên và tầng sâu. Để đối chiếu nhất quán với Hình~3, Hình~4 và Hình~8b của bài báo gốc trên cửa sổ công khai 12 giờ, hệ thống của nhóm tách riêng kích thước dịch vụ phân biệt sau chuẩn hóa hai phía, độ sâu hữu hiệu trên cây gọi, bốn đường cong phân bố bậc (bậc gộp toàn đồ thị so với bậc cục bộ trong từng trace) và tỷ trọng giao thức tính trên mẫu số lời gọi quan sát tại từng độ sâu.
 
-\section{Đối chiếu cấu trúc và phạm vi quan sát}
-\textbf{Kích thước và độ sâu.} Luo và cộng sự phân tích bảy ngày dữ liệu vận hành và ghi nhận phân bố kích thước đồ thị có đuôi dài. Sự chênh lệch giữa trung vị và P99 của số bản ghi Bronze cũng cho thấy mức ghi nhận rất khác nhau giữa trace. Để đối chiếu trực tiếp Hình 3, nhóm dùng kích thước lời gọi sau chuẩn hóa và độ sâu hữu hiệu sau kiểm tra đường cha--con. Với Hình 4, bậc của đồ thị phụ thuộc gộp và bậc trong từng trace trả lời hai câu hỏi khác nhau. Với Hình 8b, mẫu số là số lời gọi quan sát tại từng độ sâu, vì vậy một độ sâu hiếm có thể có tỷ lệ giao thức cao chỉ từ ít lời gọi. \href{https://doi.org/10.1145/3472883.3487003}{Luo và cộng sự, SoCC 2021}.
+\textbf{Mức độ tập trung lưu lượng theo dịch vụ.} Winchester và cộng sự~\cite{winchester2025} phân tích chuỗi 14 ngày của bộ dữ liệu Alibaba v2022 và chỉ ra sự bất bình đẳng lớn về lưu lượng cũng như tính biến thiên theo thời gian của cấu trúc phụ thuộc, cảnh báo việc dùng đồ thị tĩnh toàn kỳ có thể làm sai lệch đánh giá động lực ngắn hạn. Trên dữ liệu v2021, nhóm định lượng trực tiếp hệ số Gini và tỷ trọng lời gọi đổ về nhóm $1\%, 5\%, 10\%$ dịch vụ đứng đầu để đối chiếu định tính về mức độ tập trung tải, đồng thời thiết kế đồ thị nhân quả mở rộng theo giờ cho bài toán dự báo RQ2.
 
-\textbf{Tập trung theo dịch vụ.} Winchester và cộng sự cho thấy phân bố tải và phụ thuộc không đều, đồng thời quan hệ phụ thuộc thay đổi theo thời gian trên Alibaba v2022. Trong IE212, tỷ trọng lời gọi đến nhóm dịch vụ đứng đầu là đại lượng có thể đối chiếu định tính. Tỷ trọng đó đếm lưu lượng trên cạnh, còn bậc đếm số láng giềng. Một caller duy nhất gọi với tần suất cao có thể làm hai thứ hạng khác nhau. Cửa sổ v2021 dài 12 giờ chỉ hỗ trợ kết luận trong khoảng quan sát. \href{https://arxiv.org/abs/2504.13141}{Winchester và cộng sự, 2025}.
+\textbf{Phạm vi diễn giải của các chỉ số trung tâm mạng.} Bakhtin và cộng sự~\cite{bakhtin2025} khảo sát góc nhìn trung tâm mạng trên 24 dự án mã nguồn mở Java Spring (53 microservice) thông qua 11 độ đo \texttt{NetworkX} tính trên \textbf{đồ thị kiến trúc tĩnh tái dựng từ mã nguồn}; nghiên cứu đó \textbf{không đánh giá hai độ đo \texttt{PageRank} và \texttt{K-core}}, đồng thời không gắn với lưu lượng lời gọi hay độ trễ runtime. Do đó, công trình của Bakhtin và cộng sự chỉ đóng vai trò gợi mở khái niệm về việc mô tả vai trò cấu trúc của microservice bằng lý thuyết đồ thị, không thể chuyển giao cơ học các kết luận từ đồ thị tĩnh mã nguồn mở sang đồ thị vết thực thi quy mô công nghiệp của Alibaba. Trong đồ thị runtime của IE212, thứ hạng \texttt{PageRank} hay \texttt{Betweenness} cao chỉ xác định các dịch vụ giữ vị trí cấu trúc đáng chú ý; mối liên hệ của chúng với tải và thời gian đáp ứng phải được kiểm định thực nghiệm trên phần dữ liệu ghép được với telemetry.
 
-\textbf{Ý nghĩa của centrality.} Bakhtin và cộng sự đối chiếu chỉ số mạng với chỉ số phần mềm trên 24 dự án mã nguồn mở và 53 microservice. Trong đồ thị runtime của IE212, một callee có PageRank cao có thể nhận nhiều lời gọi từ các caller quan trọng; một dịch vụ có betweenness cao có thể nằm giữa các nhóm phụ thuộc. Cả hai đều là đặc điểm cấu trúc. Muốn kiểm tra liên hệ với hiệu năng cần ghép đúng dịch vụ với telemetry và công bố số dịch vụ có RT, tải và tài nguyên đo được. \href{https://arxiv.org/abs/2501.13520}{Bakhtin và cộng sự, ICSA 2025}.
-\input{t36}
+\section{Vị trí trong đồ thị, tải và độ trễ trên lát cắt mẫu 10 phút}
+Trong lát cắt 10 phút đầu tiên ($0 \le t < 600\,000\text{ ms}$), nhóm kết hợp toàn bộ 200 phân vùng CASPER đã chọn với dữ liệu telemetry của lượt nghiệm thu Silver \texttt{t10\_20261125T190326Z}. Sau khi loại bỏ cạnh tự nối và các đầu mút chưa xác định, đồ thị lát cắt 10 phút có $4.807$ dịch vụ. Phía telemetry ghi nhận $1.213$ dịch vụ có lưu lượng \texttt{providerRPC} hợp lệ, trong đó có $480$ dịch vụ đồng thời xuất hiện trên đồ thị lời gọi. Tỷ lệ bao phủ đạt $10{,}0\%$ nếu lấy tập đỉnh đồ thị làm mẫu số ($480 / 4.807$) và đạt $39{,}6\%$ nếu lấy tập dịch vụ có telemetry làm mẫu số ($480 / 1.213$); hai tỷ lệ dùng chung tử số $480$ nhưng trả lời hai câu hỏi kiểm toán khác nhau.
 
-\section{Kết quả Gold trên toàn cửa sổ}
+Trên $480$ dịch vụ ghép được, các dịch vụ được xếp hạng theo tổng bậc vào và bậc ra của các cạnh có hướng phân biệt (nhiều quan sát của cùng một chiều cạnh chỉ đóng góp một đơn vị bậc; khi đồng hạng, mã định danh dịch vụ xác định thứ tự cố định). Mỗi dịch vụ được lấy trung bình theo các phút có số đo hợp lệ, trong đó độ trễ từng phút gia quyền theo tải của các container và CPU/bộ nhớ giữ nguyên tỷ lệ sử dụng trên quota container; Bảng~\ref{tab:t36_10m_sample} trình bày giá trị trung vị giữa các dịch vụ trong hai nhóm phân tầng ($10\%$ đứng đầu và $90\%$ còn lại, tái lập từ \path{scripts/t36_observed_degree_sample.sql} và \path{reports/tables/t36_degree_t10_0_600000ms.csv}).
+
+\begin{table}[htbp]
+\centering
+\caption{Đối chiếu trung vị tải, độ trễ và tài nguyên theo nhóm tổng bậc trên lát cắt 10 phút đầu ($480$ dịch vụ giao cắt).}
+\label{tab:t36_10m_sample}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Nhóm theo tổng bậc & Số dịch vụ & Tải (gọi/s) & RT (ms) & CPU & Bộ nhớ \\
+\midrule
+10\% đứng đầu & 48 & 9.540,95 & 18,11 & 0,1582 & 0,7059 \\
+90\% còn lại & 432 & 700,81 & 12,67 & 0,1186 & 0,6433 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Trong tập giao cắt 10 phút này, lưu lượng trung vị của nhóm $10\%$ bậc cao nhất gấp $13{,}6$ lần nhóm còn lại ($9.540{,}95$ so với $700{,}81\text{ lời gọi/s}$), trong khi chênh lệch độ trễ trung vị chỉ là $5{,}44\text{ ms}$ ($18{,}11\text{ ms}$ trên $47/48$ dịch vụ có RT hợp lệ so với $12{,}67\text{ ms}$ trên $420/432$ dịch vụ; CPU và bộ nhớ đầy đủ trên cả $480$ dịch vụ). Khoảng cách lớn về tải đi kèm chênh lệch vừa phải về độ trễ cho thấy các dịch vụ kết nối rộng thường đảm nhận lưu lượng lớn nhưng đã được cấp phát năng lực phục vụ tương ứng trong vận hành bình thường. Phép phân tầng toàn cửa sổ 12 giờ ở mục tiếp theo mở rộng đối chiếu này sang thước đo \texttt{PageRank} có trọng số trên đồ thị Gold kèm kiểm định Spearman--Holm, tách biệt rõ với việc phân tích sai số dự báo cấp dịch vụ trên tập Test (\path{reports/tables/rq2_test_errors_by_service.csv}) ở Chương~5.
+
+\section{Kết quả Gold trên toàn cửa sổ 12 giờ}
+Trên toàn bộ $2.079.687$ trace có lời gọi chính tắc ở tầng Gold (\path{artifacts/full12h/graphs/rq1_summary.json}), số dịch vụ phân biệt mỗi trace có trung bình $11{,}6875$, trung vị $7$, phân vị $95\%$ bằng $36$ và ngưỡng cắt phân vị $99\%$ đạt $K_{0.99} = 72$ dịch vụ ($2.058.970$ trace nằm trong miền khớp rời rạc $\{1, \dots, 72\}$). Bảng~\ref{tab:rq1_burr_fit} và Hình~\ref{fig:rq1_fig3ab} (trái) cho thấy mô hình \texttt{Burr XII} rời rạc ($c = 3{,}9388$, $\lambda = 3{,}7908$, $k = 0{,}2782$) đạt mức phù hợp tốt nhất trong bốn họ ứng viên với $\mathrm{AIC} = 13.015.464{,}72$ và khoảng cách Kolmogorov--Smirnov rời rạc $\mathrm{KS} = 0{,}0255$, giảm $\mathrm{AIC}$ lần lượt $155.270{,}62$ điểm so với \texttt{LogNormal} ($\mathrm{KS} = 0{,}0839$), $808.626{,}06$ điểm so với \texttt{Exponential} ($\mathrm{KS} = 0{,}1591$) và $1.798.941{,}87$ điểm so với \texttt{Discrete Power-Law} ($\alpha = 0{,}9205$, $\mathrm{KS} = 0{,}2192$). Kết quả này xác nhận phát hiện định tính của Luo và cộng sự~\cite{luo2021} rằng kích thước call-graph của Alibaba tuân theo họ phân phối Burr XII tốt hơn nhiều so với luật lũy thừa thuần túy.
+
+\IfFileExists{../reports/tables/rq1_size_distribution_fit.tex}{
+    \begin{table}[htbp]
+    \centering
+    \caption{So sánh khớp phân phối rời rạc kích thước call-graph trên lưới số nguyên cắt đuôi tại phân vị $99\%$ ($K_{0.99} = 72$, $N = 2.058.970$ trace).}
+    \label{tab:rq1_burr_fit}
+    \input{../reports/tables/rq1_size_distribution_fit.tex}
+    \end{table}
+}{}
+
 \IfFileExists{../reports/tables/luo_2021_comparison.tex}{
-  \begin{center}
-  \resizebox{\linewidth}{!}{\input{../reports/tables/luo_2021_comparison.tex}}
-  \end{center}
-  Bảng đối chiếu dùng thống kê sau chuẩn hóa cho cùng cửa sổ IE212; cột tham chiếu giữ cửa sổ bảy ngày của Luo. Trong các mô hình có cùng miền kích thước, AIC thấp hơn biểu thị mức khớp tốt hơn sau khi tính số tham số.
-}{Bản nháp hiện có kết quả Bronze trên đủ 200 phân vùng và kết quả ghép telemetry trên cửa sổ T10. Các bảng Gold sẽ được đưa vào chương khi pipeline xuất kết quả RQ1.}
+    \begin{table}[htbp]
+    \centering
+    \caption{Đối chiếu các chỉ số cấu trúc call-graph trên cửa sổ 12 giờ của IE212 với tham chiếu 7 ngày của Luo và cộng sự~\cite{luo2021}.}
+    \label{tab:luo_2021_comparison}
+    \resizebox{\linewidth}{!}{\input{../reports/tables/luo_2021_comparison.tex}}
+    \end{table}
+}{}
+
+\begin{figure}[htbp]
+    \centering
+    \IfFileExists{../reports/figures/luo_fig3a_callgraph_size_burr_fit.png}{
+        \includegraphics[width=0.48\linewidth]{../reports/figures/luo_fig3a_callgraph_size_burr_fit.png}
+    }{}\hfill
+    \IfFileExists{../reports/figures/luo_fig3b_callgraph_depth_cdf.png}{
+        \includegraphics[width=0.48\linewidth]{../reports/figures/luo_fig3b_callgraph_depth_cdf.png}
+    }{}
+    \caption{Hàm phân phối tích lũy kích thước call-graph khớp PMF rời rạc Burr XII (trái) và phân bố độ sâu lời gọi (phải), đối chiếu Hình~3a--3b của Luo và cộng sự~\cite{luo2021}.}
+    \label{fig:rq1_fig3ab}
+\end{figure}
+
+Bảng~\ref{tab:luo_2021_comparison} và Hình~\ref{fig:rq1_fig3ab} (phải) cho thấy độ sâu hữu hiệu trên toàn bộ $2.079.687$ trace có trung bình $6{,}8027$ và độ lệch chuẩn $3{,}1614$, cao hơn mức trung bình $4{,}27 \pm 3{,}25$ trên cửa sổ 7 ngày của Luo~\cite{luo2021}; tuy nhiên, khi thu hẹp về đúng $279.747$ trace liên thông hoàn chỉnh (\texttt{structurally\_complete} trong Bảng~\ref{tab:rq1_sensitivity}), độ sâu trung bình giảm về $4{,}6346 \pm 0{,}8603$ (kích thước trung bình $6{,}7066$ dịch vụ), tiệm cận sát thông số bài báo gốc và cho thấy nhóm trace dài bị khuyết mảnh cha ở tầng lấy mẫu đẩy trung bình toàn tập lên cao hơn. Trên Hình~\ref{fig:rq1_fig4_8b}, bốn đường phân bố bậc tái hiện rõ sự tách lớp giữa đồ thị phụ thuộc gộp toàn cửa sổ và cây gọi từng trace (bậc ra trên đồ thị gộp vươn tới hàng trăm láng giềng trong khi bậc trong từng trace nhỏ hơn nhiều), còn biểu đồ phân rã giao thức theo độ sâu (Hình~8b) ghi nhận \texttt{http} chiếm $100{,}00\%$ lời gọi ở tầng biên $\text{depth}=1$, trong khi từ $\text{depth} \ge 2$ trở đi, truy vấn bộ nhớ đệm \texttt{IP(S2M)} (\texttt{mc}) chiếm tới $61{,}87\%$, \texttt{RPC} chiếm $25{,}17\%$, \texttt{http} còn $8{,}99\%$, truy vấn cơ sở dữ liệu \texttt{IP(S2D)} (\texttt{db}) chiếm $2{,}14\%$, hàng đợi \texttt{MQ} chiếm $1{,}74\%$ và lời gọi nội bộ \texttt{IP(S\textasciicircum{}2)} chiếm $0{,}08\%$.
+
+\begin{figure}[htbp]
+    \centering
+    \IfFileExists{../reports/figures/luo_fig4_degree_4curves.png}{
+        \includegraphics[width=0.48\linewidth]{../reports/figures/luo_fig4_degree_4curves.png}
+    }{}\hfill
+    \IfFileExists{../reports/figures/luo_fig8b_comm_breakdown.png}{
+        \includegraphics[width=0.48\linewidth]{../reports/figures/luo_fig8b_comm_breakdown.png}
+    }{}
+    \caption{Bốn đường phân bố bậc vào/ra ở cấp đồ thị gộp và cấp từng trace (trái, Hình~4) cùng cơ cấu loại giao tiếp theo độ sâu (phải, Hình~8b) đối chiếu Luo và cộng sự~\cite{luo2021}.}
+    \label{fig:rq1_fig4_8b}
+\end{figure}
+
+Trên đồ thị phụ thuộc dịch vụ Gold sau khi loại tự nối ($12.647$ đỉnh dịch vụ, $34.847$ cặp cạnh có hướng phân biệt $(u,v)$ tương ứng $34.864$ cạnh phân biệt theo giao thức trong tổng số $35.259$ dòng cạnh Gold; bảng xếp hạng đầy đủ lưu tại \path{reports/tables/rq1_service_centrality.csv}), tổng cộng $54.783.475$ lời gọi đi vào phân bố tập trung cao với hệ số $\mathrm{Gini} = 0{,}9690$: nhóm $1\%$ dịch vụ đầu nhận $76{,}85\%$ tổng lời gọi, nhóm $5\%$ đầu nhận $92{,}75\%$ (sát mức $\approx 95\%$ trong Luo~\cite{luo2021} và tương đồng định tính với quy luật tập trung tải trên v2022 của Winchester~\cite{winchester2025}), và nhóm $10\%$ đầu nhận $96{,}21\%$. Bảng~\ref{tab:rq1_sensitivity} kiểm tra thêm hai chiều độ nhạy quan trọng: (1) khi loại bỏ các nút nhận lưu trữ trạng thái \texttt{db}/\texttt{mc} (\texttt{stateless\_only}), số đỉnh giảm $74{,}88\%$ từ $12.647$ xuống $3.177$ dịch vụ ($11.397$ cạnh), bậc tổng trung bình tăng từ $5{,}5107$ lên $7{,}1640$ do loại bỏ hàng nghìn nút lá lưu trữ chỉ nhận lời gọi, nhưng mức tập trung tải vẫn duy trì ở $\mathrm{Gini} = 0{,}9656$ (top-$5\%$ nhận $90{,}96\%$); và (2) khi tăng dần số phân vùng CASPER từ $25\%$ ($50$ phân vùng, $520.566$ trace) lên $50\%, 75\%$ và $100\%$ ($200$ phân vùng, $2.079.687$ trace), kích thước trung bình hội tụ ổn định quanh $11{,}6873$--$11{,}6924$ và độ sâu trung bình ổn định quanh $6{,}7968$--$6{,}8048$, chứng tỏ mẫu 200 phân vùng đã bão hòa thống kê bậc một của cây gọi.
+
 \IfFileExists{../reports/tables/rq1_sensitivity.tex}{
-  \begin{center}\resizebox{\linewidth}{!}{\input{../reports/tables/rq1_sensitivity.tex}}\end{center}
-  Bảng độ nhạy thay đổi tập cạnh hoặc tập trace. Khi mẫu số thay đổi, chênh lệch thứ hạng có thể phản ánh các đỉnh hoặc trace bị loại.
+    \begin{table}[htbp]
+    \centering
+    \caption{Phân tích độ nhạy RQ1 theo cấu trúc phi trạng thái, độ hoàn chỉnh trace và tỷ lệ hội tụ phân vùng CASPER.}
+    \label{tab:rq1_sensitivity}
+    \resizebox{\linewidth}{!}{\input{../reports/tables/rq1_sensitivity.tex}}
+    \end{table}
 }{}
+
+Đối với bài toán đối chiếu phi nhân quả giữa trung tâm mạng và hiệu năng vận hành trên toàn cửa sổ 12 giờ (T36, chi tiết tại \path{reports/tables/rq1_centrality_telemetry_correlation.csv} và \path{reports/tables/rq1_centrality_tier_telemetry.csv}), có $1.047$ dịch vụ khớp thành công giữa bảng centrality Gold ($12.647$ đỉnh, độ phủ $8{,}28\%$) và bảng telemetry ($1.303$ dịch vụ, độ phủ $80{,}35\%$). Bảng~\ref{tab:rq1_centrality_telemetry} và Hình~\ref{fig:rq1_t36_centrality} cho thấy tầng $10\%$ \texttt{PageRank} cao nhất ($105$ dịch vụ) gánh lưu lượng trung bình $42.939{,}34\text{ lời gọi/s}$ (trung vị $9.668{,}07$), cao gấp $13{,}49$ lần tầng $50\%$ cuối ($523$ dịch vụ, trung bình $3.183{,}47$, trung vị $150{,}72$) và sử dụng CPU container cao hơn ($0{,}1853$ so với $0{,}1386$), nhưng lại có độ trễ RPC trung bình thấp hơn ($37{,}673\text{ ms}$ so với $47{,}049\text{ ms}$; trung vị $11{,}241\text{ ms}$ so với $15{,}806\text{ ms}$). Kiểm định tương quan hạng Spearman trên $30$ cặp chỉ số khẳng định cả năm độ đo cấu trúc đều tương quan thuận có ý nghĩa thống kê sau hiệu chỉnh Holm với lưu lượng \texttt{mean\_mcr} (mạnh nhất ở \texttt{PageRank}: $\rho = 0{,}3924$, $p_{\text{Holm}} = 7{,}07 \times 10^{-36}$, $n = 978$; kế đến \texttt{in\_degree}: $\rho = 0{,}3794$, $p_{\text{Holm}} = 2{,}20 \times 10^{-33}$; \texttt{kcore}: $\rho = 0{,}2971$; \texttt{approx\_betweenness}: $\rho = 0{,}2941$; \texttt{out\_degree}: $\rho = 0{,}2725$) và với \texttt{mean\_cpu} ($\rho \in [0{,}0981, 0{,}1494]$, $p_{\text{Holm}} < 0{,}02$). Ngược lại, đối với độ trễ \texttt{mean\_rt\_ms}, \texttt{PageRank} ($\rho = -0{,}0926$, $p_{\text{Holm}} = 0{,}0378$) và \texttt{in\_degree} ($\rho = -0{,}1173$, $p_{\text{Holm}} = 0{,}0038$) mang tương quan âm nhẹ, trong khi \texttt{out\_degree} ($\rho = +0{,}1209$, $p_{\text{Holm}} = 0{,}0026$) và \texttt{kcore} ($\rho = +0{,}1109$, $p_{\text{Holm}} = 0{,}0072$) mang tương quan dương nhẹ. Hiện tượng phân kỳ dấu này có cơ sở kiến trúc rõ ràng: các dịch vụ có bậc vào và PageRank lớn thường là dịch vụ nền tảng tốc độ cao được tối ưu hóa, còn các dịch vụ có bậc ra lớn đóng vai trò nút gọi tổng hợp phải chờ phản hồi tuần tự hoặc song song từ nhiều dịch vụ hạ nguồn.
+
 \IfFileExists{../reports/tables/rq1_centrality_telemetry.tex}{
-  \begin{center}\resizebox{\linewidth}{!}{\input{../reports/tables/rq1_centrality_telemetry.tex}}\end{center}
+    \begin{table}[htbp]
+    \centering
+    \caption{Đối chiếu phi nhân quả theo ba phân tầng PageRank với lưu lượng, độ trễ và tài nguyên container trên toàn cửa sổ 12 giờ ($1.047$ dịch vụ giao cắt).}
+    \label{tab:rq1_centrality_telemetry}
+    \resizebox{\linewidth}{!}{\input{../reports/tables/rq1_centrality_telemetry.tex}}
+    \end{table}
 }{}
-\IfFileExists{../reports/figures/luo_fig4_degree_4curves.png}{
-  \begin{center}\includegraphics[width=.85\linewidth]{../reports/figures/luo_fig4_degree_4curves.png}\end{center}
+
+\IfFileExists{../reports/figures/rq1_centrality_vs_latency_load.png}{
+    \begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.82\linewidth]{../reports/figures/rq1_centrality_vs_latency_load.png}
+    \caption{Đối chiếu phi nhân quả giữa phân tầng PageRank với lưu lượng RPC và độ trễ trung bình trên tập dịch vụ giao cắt 12 giờ (T36).}
+    \label{fig:rq1_t36_centrality}
+    \end{figure}
 }{}
-\IfFileExists{../reports/figures/luo_fig8b_comm_breakdown.png}{
-  \begin{center}\includegraphics[width=.85\linewidth]{../reports/figures/luo_fig8b_comm_breakdown.png}\end{center}
+
+\chapter{Dự báo độ trễ RPC nhân quả theo bậc đặc trưng (RQ2)}
+
+\section{Định nghĩa nhãn mục tiêu, phễu lọc Common Cohort và cổng chống rò rỉ}
+Đơn vị dự báo của RQ2 là cặp dịch vụ--phút gốc $(s, t)$, trong đó toàn bộ đặc trưng chỉ được sử dụng thông tin quan sát đến hết phút $t$ để dự báo độ trễ RPC trung bình phía cung cấp ở đúng phút kế tiếp $t + \Delta t$ ($\Delta t = 60\,000\text{ ms}$). Gọi $C(s, u)$ là tập container hợp lệ của dịch vụ $s$ tại phút $u$, với lưu lượng $q_{i,u} = \text{providerRPC\_MCR}_{i,u}$ và độ trễ $r_{i,u} = \text{providerRPC\_RT}_{i,u}$ (đã loại bỏ các bản ghi mang cờ \texttt{http\_metric\_suspect}). Độ trễ trung bình gia quyền lưu lượng và nhãn mục tiêu được xác định bởi:
+\begin{equation}
+    \overline{\mathrm{RT}}(s, u) = \frac{\sum_{i \in C(s,u)} q_{i,u}\, r_{i,u}}{\sum_{i \in C(s,u)} q_{i,u}}, \qquad y(s, t) = \overline{\mathrm{RT}}(s, t + \Delta t),
+    \label{eq:rq2_target}
+\end{equation}
+với điều kiện mẫu số $\sum_{i \in C(s,u)} q_{i,u} > 0$ và tỷ lệ phủ container hợp lệ đạt tối thiểu $0{,}80$. Hệ thống dựng lưới phút tường minh cho từng dịch vụ và lấy nhãn $t + \Delta t$ qua phép kết nối chính xác theo dấu thời gian mili-giây thay vì hàm dịch dòng \texttt{LEAD(1)} bắc qua khoảng trống mất dữ liệu.
+
+Trên dữ liệu thực thi 12 giờ (\path{artifacts/full12h/gold/split_boundaries.json} và \path{artifacts/full12h/gold/cohort_loss.json}), trục thời gian của nhãn trải dài qua $721$ mốc phút duy nhất ($60.000\text{ ms}$ đến $43.260.000\text{ ms}$), chia thành $505$ phút thuộc miền \texttt{train} ($\le 30.300.000\text{ ms}$, trong đó $180$ phút đầu $\le 10.800.000\text{ ms}$ dành làm cửa sổ khởi động đồ thị và độ trễ trượt), $108$ phút \texttt{validation} ($\le 36.780.000\text{ ms}$) và $108$ phút \texttt{test} ($\le 43.260.000\text{ ms}$). Từ tổng cộng $939.463$ dòng dịch vụ--phút của $1.303$ dịch vụ, việc lọc nhãn mục tiêu hợp lệ giữ lại $841.215$ dòng ($1.213$ dịch vụ, loại $98.248$ dòng khuyết nhãn hoặc độ phủ $< 80\%$); bước cắt bỏ giai đoạn khởi động 180 phút giữ lại $630.602$ dòng; và bước lọc đủ lịch sử trễ bậc $A$ thu được \textbf{Common Cohort gồm đúng $627.414$ dòng trên $1.203$ dịch vụ} ($3.188$ dòng bị loại ở bậc $A$, và $0$ dòng bị rơi thêm khi ghép bậc $B$ cũng như bậc $C$), phân bổ thành $378.492$ dòng \texttt{train} ($1.201$ dịch vụ), $125.296$ dòng \texttt{validation} và $123.626$ dòng \texttt{test} ($1.187$ dịch vụ xuất hiện ở tập kiểm thử, trong đó $1.171$ dịch vụ có tối thiểu $20$ mẫu kiểm thử phục vụ tính \texttt{Macro MAE}). Nhánh đồ thị nhân quả tiền-$t$ (\path{artifacts/full12h/features/feature_manifest.json}) sinh đúng $10$ lát cắt mở rộng mỗi 60 phút (\texttt{snapshot\_id = 0..9}), tăng dần từ $7.927$ đỉnh / $17.336$ cạnh ở mốc $3.660.000\text{ ms}$ lên $10.000$ đỉnh / $23.854$ cạnh tại hết giai đoạn khởi động ($10.800.000\text{ ms}$) và khóa trần tại biên cuối tập huấn luyện $30.300.000\text{ ms}$ với $12.074$ đỉnh / $31.914$ cạnh có hướng. Cả sáu hạng mục kiểm toán không rò rỉ tại \textbf{Stage Gate T45a} (\path{reports/data_quality/stage_gate_t45a.md}) và kiểm tra đồng nhất $1.730.764 = 14 \times 123.626$ dự báo kiểm thử tại \textbf{Stage Gate T45b} (\path{reports/data_quality/stage_gate_t45b.md}) đều đạt trạng thái \texttt{PASS} tuyệt đối ($0$ vi phạm).
+
+\section{Cơ sở toán học của kiểm soát nhiễu định danh, biến đổi mục tiêu và kiểm định cặp}
+
+\subsection{Vai trò khử nhiễu hiệu ứng cố định của bậc \texorpdfstring{$A_{\text{id}}$}{A\_id}}
+Trong mô hình gộp đa dịch vụ (\textit{global pooled model}) như \texttt{Global LightGBM}, mức độ trễ nền $\mu_s$ chênh lệch hàng chục lần giữa các dịch vụ truy xuất bộ nhớ nhanh và các dịch vụ xử lý nghiệp vụ nặng. Nếu chuyển thẳng từ $A \to B$ mà thiếu bậc trung gian $A_{\text{id}}$, mô hình cây quyết định phi tuyến có thể sử dụng các giá trị thực biến thiên chậm theo dịch vụ như $\mathrm{PageRank}(s)$ hoặc $\mathrm{Betweenness}(s)$ làm \textit{mã định danh giả} (\textit{pseudo-identifier}) để phân hoạch cây và ghi nhớ mức nền tĩnh $\mu_s$. Khi đó, biến thiên sai số ở bước $A \to B$ bị trộn lẫn giữa tín hiệu cấu trúc đồ thị thật và hiệu ứng cố định theo thực thể (\textit{entity fixed effects}). Việc chèn bậc $A_{\text{id}}$ buộc mô hình hấp thụ dị biệt tĩnh hợp lệ từ tập \texttt{train} trước; các phép đối sánh $A_{\text{id}} \to B$ và $B \to B_{\text{dynamic}}$ nhờ vậy cô lập đúng phần đóng góp của vị trí topo tiền-$t$ và lan truyền tải động 1-hop.
+
+\subsection{Phép biến đổi \texorpdfstring{$\log(1+y)$ / $\exp(\hat{z})-1$}{log1p / expm1} dưới hàm mất mát \texorpdfstring{$L_1$ và $L_2$}{L1 và L2}}
+Do độ trễ RPC $y \ge 0$ có phân phối lệch phải nặng với các phút đột biến tải, cả \texttt{Ridge} và \texttt{Global LightGBM} đều huấn luyện trên biến mục tiêu $z = g(y) = \log(1 + y)$ và khôi phục dự báo trên thang mili-giây qua $\hat{y} = \max(\exp(\hat{z}) - 1,\, 0)$. Tính chất thống kê của phép nghịch đảo này phụ thuộc trực tiếp vào hàm mất mát huấn luyện và cơ chế ngoại suy của từng họ mô hình:
+\begin{itemize}
+    \item \textbf{Tính bất biến phân vị và chặn biên lá dưới mất mát $L_1$ (\texttt{Global LightGBM})}: Với mục tiêu tối ưu \texttt{objective = regression\_l1}, nghiệm lý thuyết hội tụ về trung vị có điều kiện $\hat{z}_{L_1}(x) = \mathrm{Med}(\log(1 + Y) \mid X = x)$. Vì $g(y) = \log(1 + y)$ là hàm tăng ngặt và liên tục trên $[0, \infty)$, toán tử phân vị bảo toàn qua phép biến đổi đơn điệu:
+    \begin{equation}
+        \exp(\mathrm{Med}(\log(1 + Y) \mid X = x)) - 1 = \mathrm{Med}(Y \mid X = x).
+    \end{equation}
+    Dự báo $\hat{y}$ của \texttt{Global LightGBM} vì vậy ước lượng trực tiếp trung vị có điều kiện trên thang mili-giây gốc---nghiệm tối ưu lý thuyết của thước đo $\mathrm{MAE}$---đồng thời giá trị dự báo ở mỗi nút lá bị chặn trong miền quan sát của tập huấn luyện nên không bị bùng nổ hàm mũ trước các điểm ngoại lai.
+    \item \textbf{Độ chệch Jensen và độ nhạy ngoại suy hàm mũ dưới mất mát $L_2$ tuyến tính (\texttt{Ridge})}: Hồi quy tuyến tính chuẩn hóa $L_2$ ước lượng tổ hợp tuyến tính $\hat{z}_{L_2}(x) = w^\top \tilde{x} + b \approx \mathrm{E}[\log(1 + Y) \mid X = x]$. Một mặt, theo bất đẳng thức Jensen cho hàm lồi ngặt $\exp(\cdot)$ khi $\mathrm{Var}(Z \mid X = x) > 0$, $\exp(\mathrm{E}[Z \mid X = x]) - 1 < \mathrm{E}[Y \mid X = x]$ gây xu hướng dự báo thấp ở vùng bình thường. Mặt khác, khi một số đặc trưng định lượng có đuôi nặng trên tập kiểm thử (như lưu lượng hoặc độ trễ tức thời đột biến nhiều độ lệch chuẩn sau \texttt{StandardScaler}), phép ngoại suy tuyến tính không bị chặn có thể sinh ra một tỷ lệ nhỏ điểm có $\hat{z}_{L_2}$ dương lớn, làm $\exp(\hat{z}_{L_2}) - 1$ khuếch đại theo cấp số mũ và kéo trung bình cộng $\mathrm{MAE}/\mathrm{RMSE}$ toàn tập tăng vọt dù sai số trung vị cấp dịch vụ vẫn nhỏ. Cả hệ số phạt $\alpha \in \{0{,}1,\dots,100\}$ của \texttt{Ridge} lẫn $30$ cấu hình thử nghiệm xác định (\texttt{seed = 1217}) của \texttt{Global LightGBM} ở mỗi bậc đều được chọn hoàn toàn dựa trên $\mathrm{MAE}$ mili-giây của tập \texttt{validation} (\path{artifacts/full12h/models/training_summary.json}).
+\end{itemize}
+
+\subsection{Tính bổ trợ giữa kiểm định dấu hạng Wilcoxon theo dịch vụ và Moving-Block Bootstrap 15 phút}
+Sai số dự báo trên dữ liệu bảng dịch vụ--phút $e_{s,t} = |y_{s,t} - \hat{y}^{(\text{base})}_{s,t}| - |y_{s,t} - \hat{y}^{(\text{ext})}_{s,t}|$ vi phạm giả định độc lập cùng phân phối theo hai chiều: tự tương quan chuỗi thời gian trong từng dịch vụ và tương quan đồng thời giữa các dịch vụ cùng chịu biến động lưu lượng cụm. Hai cơ chế suy luận phi tham số được kết hợp bổ trợ: (1) \textbf{kiểm định cặp Wilcoxon signed-rank hiệu chỉnh Holm--Bonferroni ở cấp dịch vụ} rút gọn tập \texttt{test} thành $N_{\text{svc}} = 1.187$ cặp $(\mathrm{MAE}^{(\text{base})}_s, \mathrm{MAE}^{(\text{ext})}_s)$, khử tự tương quan theo phút trong nội bộ từng dịch vụ và báo cáo tương quan hạng-song phân $r_{\text{rb}} \in [-1, 1]$; (2) \textbf{khoảng tin cậy $95\%$ Moving-Block Bootstrap khối $B = 15$ phút} lấy mẫu lại đồng thời các lát cắt thời gian dài 15 phút trên toàn bộ dịch vụ để bảo toàn tự tương quan ngắn hạn và đồng biến động chéo khi ước lượng độ bất định của $\Delta\mathrm{MAE}_{\text{pooled}} = \mathrm{MAE}_{\text{base}} - \mathrm{MAE}_{\text{ext}}$ (dấu dương biểu thị cấu hình mở rộng giảm được sai số).
+
+\section{Kết quả dự báo thực nghiệm 12 giờ, kiểm định ablation và mở rộng P95}
+Bảng~\ref{tab:rq2_metrics} và Bảng~\ref{tab:rq2_ablation} tổng hợp kết quả thực nghiệm của lượt huấn luyện \texttt{run\_id}: \path{train_a6972331392645269fd8d4ad8a73a761} trên $123.626$ mẫu kiểm thử chung ($11.133$ mẫu thuộc vùng đột biến \texttt{spike\_top\_5pct} xác định theo ngưỡng phân vị từ tập \texttt{validation}). Các phát hiện định lượng chính bao gồm:
+\begin{enumerate}
+    \item \textbf{Hiệu năng tổng thể và tính dừng cục bộ của chuỗi độ trễ phút kế tiếp}: Mô hình \texttt{Global LightGBM} tại bậc lịch sử nội tại $A$ đạt $\mathrm{Pooled\ MAE}$ thấp nhất toàn thực nghiệm là \textbf{$4{,}3230\text{ ms}$} ($\mathrm{Macro\ MAE} = 4{,}6464\text{ ms}$, $\mathrm{sMAPE} = 9{,}08\%$), vượt qua tất cả các đường cơ sở phi tham số gồm \texttt{MovingAverage} 5 phút ($4{,}3473\text{ ms}$, $\mathrm{Macro\ MAE} = 4{,}7697\text{ ms}$, $\mathrm{sMAPE} = 9{,}70\%$), \texttt{MovingAverage} 15 phút ($4{,}3709\text{ ms}$), \texttt{MovingAverage} 30 phút ($4{,}5276\text{ ms}$) và \texttt{Persistence} ($4{,}9450\text{ ms}$, giảm $12{,}58\%$ sai số tuyệt đối so với Persistence). Trong vùng đột biến tải cao (\texttt{Spike MAE}), các bộ lọc trượt ngắn hạn không biến đổi logarit (\texttt{Persistence} $9{,}6060\text{ ms}$, \texttt{MovingAverage} 5 phút $9{,}6982\text{ ms}$) bám sát biên độ đỉnh tức thời hơn ước lượng trung vị có điều kiện của \texttt{LightGBM} ($11{,}1014$--$12{,}3872\text{ ms}$).
+    \item \textbf{Giải phẫu chuỗi ablation $A \to A_{\text{id}} \to B \to B_{\text{dynamic}} \to C$ trên \texttt{Global LightGBM}}: Trên tập \texttt{validation} ($125.296$ mẫu), việc bổ sung đặc trưng lan truyền động và đồng trú giúp giảm đều sai số của \texttt{LightGBM} từ $4{,}3787\text{ ms}$ ($A$) xuống $4{,}3769\text{ ms}$ ($B_{\text{dynamic}}$) và đạt cực tiểu Validation tại bậc đầy đủ $C$ với $\mathrm{Val\ MAE} = 4{,}3396\text{ ms}$, $\mathrm{Val\ RMSE} = 26{,}3113\text{ ms}$. Tuy nhiên, khi chuyển sang $108$ phút cuối của tập \texttt{test}, bước thêm định danh và tiên nghiệm tĩnh $A \to A_{\text{id}}$ làm $\mathrm{Pooled\ MAE}$ tăng nhẹ $0{,}1512\text{ ms}$ ($\Delta\mathrm{MAE} = -0{,}1512\text{ ms}$, CI $95\%$ $[-0{,}1726, -0{,}1119]$, $p_{\text{Holm}} = 2{,}41 \times 10^{-17}$, $r_{\text{rb}} = -0{,}289$) do hiện tượng trượt phân phối mức nền của một số dịch vụ giữa đầu và cuối cửa sổ 12 giờ. Đáng chú ý, đối sánh trực tiếp chứng minh vai trò thiết yếu của bậc kiểm soát $A_{\text{id}}$: trong tổng mức lệch $\Delta\mathrm{MAE}(A \to B) = -0{,}1702\text{ ms}$, phần lớn ($88{,}8\%$) xuất phát từ hiệu ứng cố định định danh $A \to A_{\text{id}}$ ($-0{,}1512\text{ ms}$), còn phần biến thiên thuần túy khi thêm centrality đồ thị tiền-$t$ ($A_{\text{id}} \to B$) chỉ là $-0{,}0190\text{ ms}$ (CI bootstrap $[-0{,}0386, +0{,}0174]$ cắt qua điểm $0$). Ở chiều ngược lại, bước nâng từ $B_{\text{dynamic}} \to C$ (bổ sung tài nguyên máy chủ và hoạt động đồng trú \texttt{coloc\_other\_*}) cải thiện $\mathrm{Pooled\ MAE}$ trên tập \texttt{test} thêm \textbf{$+0{,}0497\text{ ms}$} ($4{,}5102 \to 4{,}4605\text{ ms}$, CI bootstrap khối 15 phút dương hoàn toàn $[+0{,}0299, +0{,}0674]\text{ ms}$, $p_{\text{Holm}} = 0{,}0528$ ở ngưỡng biên cấp dịch vụ) và đưa \texttt{LightGBM} bậc $C$ đạt \textbf{$\mathrm{Pooled\ RMSE}$ thấp nhất trong họ LightGBM trên tập Test là $28{,}4982\text{ ms}$} (thấp hơn $28{,}9117\text{ ms}$ của bậc $A$), cho thấy thông tin tranh chấp tài nguyên cùng host giúp kiềm chế các sai số bình phương lớn ở đuôi phân phối.
+    \item \textbf{Hiện tượng khuếch đại ngoại suy hàm mũ ở \texttt{Ridge}}: Dù chọn mức điều chuẩn tối đa $\alpha = 100{,}0$ trên tập \texttt{validation} và có chênh lệch trung vị cấp dịch vụ rất nhỏ ($\mathrm{median}\ \Delta\mathrm{MAE}_s \in [-0{,}2969, +0{,}1229]\text{ ms}$), một số ít điểm ngoại lai tuyến tính trên thang $\log(1+y)$ bị hàm $\exp(\hat{z}) - 1$ phóng đại làm $\mathrm{Pooled\ MAE}$ của \texttt{Ridge} lên tới $5.910{,}42\text{ ms}$ ở bậc $A$ và $64.926{,}93\text{ ms}$ ở bậc $A_{\text{id}}$ ($\mathrm{sMAPE} \approx 72{,}86\%$--$74{,}60\%$). Đáng lưu ý về mặt cấu trúc tuyến tính, khi lần lượt bổ sung các biến điều hòa đồ thị và đồng trú từ $A_{\text{id}} \to B \to B_{\text{dynamic}} \to C$, sai số gộp của \texttt{Ridge} giảm đơn điệu qua cả ba chặng ($64.926{,}93 \to 45.476{,}74 \to 37.396{,}06 \to 29.843{,}52\text{ ms}$ với các khoảng tin cậy bootstrap khối 15 phút đều dương). Kết quả đối lập này khẳng định mô hình cây phân hoạch bị chặn như \texttt{Global LightGBM} phù hợp hơn hẳn mô hình tuyến tính biến đổi logarit cho dữ liệu telemetry có đuôi cực nặng.
+\end{enumerate}
+
+\IfFileExists{../reports/tables/rq2_metrics_summary.tex}{
+    \begin{table}[htbp]
+    \centering
+    \caption{Kết quả dự báo độ trễ RPC phút kế tiếp trên Common Cohort của tập Test ($123.626$ dòng, $1.171$ dịch vụ đủ ngưỡng Macro, \texttt{run\_id = train\_a6972331\allowbreak 39264526\allowbreak 9fd8d4ad\allowbreak 8a73a761}).}
+    \label{tab:rq2_metrics}
+    \resizebox{\linewidth}{!}{\input{../reports/tables/rq2_metrics_summary.tex}}
+    \end{table}
 }{}
+
+\IfFileExists{../reports/tables/rq2_ablation_tests.tex}{
+    \begin{table}[htbp]
+    \centering
+    \caption{Kiểm định cặp Wilcoxon--Holm theo dịch vụ ($N_{\text{svc}} = 1.187$) và khoảng tin cậy Moving-Block Bootstrap 15 phút cho thang đặc trưng $A \to A_{\text{id}} \to B \to B_{\text{dynamic}} \to C$.}
+    \label{tab:rq2_ablation}
+    \resizebox{\linewidth}{!}{\input{../reports/tables/rq2_ablation_tests.tex}}
+    \end{table}
+}{}
+
+Hình~\ref{fig:rq2_ablation_spike} minh họa trực quan mặt bằng $\mathrm{Pooled\ MAE}$ qua năm bậc đặc trưng cùng sự chênh lệch giữa sai số toàn tập và vùng đột biến $5\%$ cao nhất của \texttt{Global LightGBM}. Hình~\ref{fig:rq2_importance} biểu diễn 15 đặc trưng có tổng độ lợi phân tách (\textit{split gain}) lớn nhất trong mô hình \texttt{Global LightGBM} bậc $C$: các biến tự hồi quy độ trễ gần nhất (\texttt{mean\_rt\_ms}, \texttt{rt\_roll\_mean\_5m}, \texttt{rt\_lag\_1m}) giữ tỷ trọng chi phối chủ đạo, theo sau là các biến lưu lượng, tiên nghiệm huấn luyện và chỉ báo tải hạ nguồn/đồng trú, lý giải nhất quán vì sao bậc $A$ đã nắm bắt phần lớn phương sai dự báo 1 phút. Bảng sai số chi tiết của từng dịch vụ phục vụ truy vấn hậu kiểm được lưu tại \path{reports/tables/rq2_test_errors_by_service.csv}.
+
+\begin{figure}[htbp]
+    \centering
+    \IfFileExists{../reports/figures/rq2_ablation_mae_bar.png}{
+        \includegraphics[width=0.48\linewidth]{../reports/figures/rq2_ablation_mae_bar.png}
+    }{}\hfill
+    \IfFileExists{../reports/figures/rq2_spike_regime_comparison.png}{
+        \includegraphics[width=0.48\linewidth]{../reports/figures/rq2_spike_regime_comparison.png}
+    }{}
+    \caption{So sánh Pooled MAE theo năm bậc đặc trưng (trái) và đối chiếu sai số toàn tập với vùng đột biến Top-5\% của Global LightGBM (phải).}
+    \label{fig:rq2_ablation_spike}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \IfFileExists{../reports/figures/rq2_feature_importance_top15.png}{
+        \includegraphics[width=0.78\linewidth]{../reports/figures/rq2_feature_importance_top15.png}
+    }{}
+    \caption{Mười lăm đặc trưng có tổng độ lợi phân tách (\textit{split gain}) cao nhất trong mô hình Global LightGBM bậc $C$.}
+    \label{fig:rq2_importance}
+\end{figure}
+
+\paragraph{Kết quả mở rộng có điều kiện P95 và cảnh báo vượt ngưỡng giả định (\texttt{T39}).}
+Trên dữ liệu lời gọi \texttt{rpc} phía nhận (\texttt{callee\_rt\_ms}) của lượt chạy 12 giờ (\path{artifacts/full12h/evaluation/rq2_evaluation_summary.json}, mục \texttt{super\_service\_extension}), tiêu chí mật độ mẫu trên tập \texttt{train} ($\ge 20$ lời gọi/phút và độ phủ $\ge 50\%$ số phút) kích hoạt thành công nhánh mở rộng (\texttt{available = true}) trên \textbf{$68$ super-services}, với mật độ trung bình $175{,}34$ lời gọi/dịch vụ--phút (bán kính khoảng tin cậy nhị thức của xác suất phân vị $95\%$ ở mức $\pm 0{,}0323$), tạo thành $14.273$ dòng huấn luyện và $4.463$ dòng kiểm thử. Trên tập kiểm thử này, dự báo phân vị $95\%$ phút kế tiếp đạt $\mathrm{P95\ MAE} = 22{,}9643\text{ ms}$ và $\mathrm{P95\ RMSE} = 61{,}2633\text{ ms}$. Khi áp ngưỡng cảnh báo vượt độ trễ giả định \texttt{hypothetical\_slo\_threshold} cố định tại phân vị $90\%$ của tập \texttt{train} (tỷ lệ dương thực tế trên tập kiểm thử đạt $9{,}81\%$, tỷ lệ phát cảnh báo của mô hình ở mức $4{,}39\%$), hệ thống ghi nhận $\mathrm{PR\text{-}AUC} = 0{,}0791$, $\mathrm{Precision} = 0{,}0408$, $\mathrm{Recall} = 0{,}0183$ và $\mathrm{F1} = 0{,}0252$. Các con số thực nghiệm này chỉ ra một giới hạn thực tế quan trọng: dù độ trễ trung bình 1 phút có thể dự báo với sai số tương đối dưới $10\%$, các cú vọt đuôi P95 trên luồng trace lấy mẫu $0{,}5\%$~\cite{luo2021,huye2024} biến động đột ngột theo từng phút và khó báo trước chính xác chỉ từ thống kê lịch sử 1 phút trước; đồng thời khẳng định một lần nữa \texttt{hypothetical\_slo\_threshold} chỉ là ngưỡng kiểm định học thuật giả định, không phải cam kết SLA vận hành của Alibaba.
+
+\chapter{Đánh giá hiệu năng động cơ xử lý dữ liệu Lakehouse (RQ3)}
+
+\section{Cơ chế thực thi truy vấn trên Parquet và cổng đối soát tương đương}
+Sự khác biệt về thời gian chạy, đỉnh bộ nhớ và khả năng hoàn thành giữa ba công cụ trên tổng cộng $52$ cấu hình thực nghiệm ($36$ cấu hình quét quy mô dữ liệu và $16$ cấu hình quét số nhân CPU tại \path{reports/tables/rq3_benchmark_summary.csv}, \path{reports/tables/rq3_benchmark_raw.csv} và \path{artifacts/full12h/benchmarks/rq3_summary.json}) bắt nguồn trực tiếp từ kiến trúc xử lý định dạng cột \texttt{Parquet} dưới ngân sách bộ nhớ cố định $5\text{ GB}$ và ngưỡng cắt thời gian $1.800\text{ s}$ cho mỗi tiến trình worker:
+\begin{enumerate}
+    \item \textbf{Giới hạn vật chất hóa toàn bảng trong RAM của \texttt{Pandas 2.3.3}}: Trong lối viết DataFrame tiêu chuẩn không truyền thủ công bộ lọc nhóm dòng xuống tầng đọc tệp, Pandas giải nén toàn bộ các cột và cả 10 giá trị liệt kê \texttt{metric} của bảng \texttt{MSRTQps} cùng bảng lời gọi thành các mảng đối tượng chuỗi và số thực trong bộ nhớ trước khi lọc và kết nối băm (\texttt{merge}), làm nhân bản nhanh vùng nhớ trung gian.
+    \item \textbf{Đẩy vị từ nhóm dòng và thực thi vector hóa luồng trong \texttt{DuckDB 2.0.1}}: Trình tối ưu truy vấn SQL tự động cắt tỉa cột (\textit{column pruning}) và đẩy trực tiếp các vị từ lọc (\texttt{metric IN ('providerRPC\_RT', 'providerRPC\_MCR')}, \texttt{NOT http\_metric\_suspect}) xuống metadata \texttt{min/max} của từng \textit{Parquet row group}, xử lý dữ liệu theo từng lô vector nhỏ (\textit{morsel-driven parallelism}) với chi phí khởi tạo gần như tức thời.
+    \item \textbf{Chi phí cố định của máy ảo JVM và cơ chế thực thi thích ứng trong \texttt{PySpark 4.1.4} đơn máy}: Trình tối ưu \texttt{Catalyst} kết hợp \texttt{Adaptive Query Execution} (64 phân vùng shuffle cố định) cũng đẩy vị từ lọc xuống Parquet và kiểm soát ổn định bộ nhớ heap khi tăng quy mô hoặc mở rộng đa luồng \texttt{local[c]}, nhưng phải gánh thời gian khởi động JVM cố định ($t_{\text{init}} \approx 10{,}8$--$22{,}8\text{ s}$) và dung lượng RSS nền của tiến trình Java lớn hơn động cơ C++ nhúng trực tiếp.
+\end{enumerate}
+
+Trước khi so sánh hiệu năng, cổng đối soát tương đương (\path{artifacts/full12h/benchmarks/rq3_equivalence_check.json}) xác nhận \texttt{equivalence\_\allowbreak all\_passed = true} trên mọi tổ hợp có từ hai động cơ hoàn thành trở lên ($0$ sai lệch): tại mức $10\%$, cả \texttt{DuckDB} và \texttt{PySpark} xuất khớp tuyệt đối $85.353$ dòng với tổng kiểm $3.415.737{,}4364$ cho \texttt{aggregate\_\allowbreak metrics}, $85.353$ dòng với tổng kiểm $3.427.776{,}0014$ cho \texttt{join\_metrics\_\allowbreak resources\_host}, và $19.539$ cạnh với tổng kiểm $6.087.246{,}0$ cho \texttt{aggregate\_\allowbreak edges}; tại mức $100\%$ của \texttt{aggregate\_\allowbreak edges}, cả hai động cơ xuất khớp tuyệt đối $35.259$ cạnh với tổng kiểm $60.866.636{,}0$.
+
+\section{Kết quả thực nghiệm RQ3 theo quy mô dữ liệu và số nhân CPU}
+Bảng~\ref{tab:rq3_summary} cùng các Hình~\ref{fig:rq3_latency}, Hình~\ref{fig:rq3_rss} và Hình~\ref{fig:rq3_scaling} trình bày chi tiết kết quả đo lường trên container Linux 8 luồng logic của máy thực thi chính (trường \texttt{spill\_mb} ghi nhận \texttt{NA} xuyên suốt do Pandas thuần bộ nhớ trong và các lượt chạy hoàn tất của DuckDB/Spark không phát sinh tệp tràn đo được ở thư mục giám sát). Ba quy luật thực nghiệm nổi bật gồm:
+\begin{itemize}
+    \item \textbf{Tại vùng dữ liệu vừa bộ nhớ ($10\%$ toàn bộ tác vụ và $100\%$ tổng hợp cạnh)}: Ở mức $10\%$ với $4$ nhân, \texttt{DuckDB} đạt thời gian thực thi ấm $t_{\text{exec}}$ nhanh hơn \texttt{PySpark} \textbf{$8{,}10$ lần} trên \texttt{aggregate\_metrics} ($14{,}446\text{ s}$ so với $117{,}064\text{ s}$, chưa kể $t_{\text{init}}$ chỉ $0{,}105\text{ s}$ so với $12{,}905\text{ s}$), nhanh hơn \textbf{$7{,}38$ lần} trên \texttt{join\_metrics\_resources\_host} ($18{,}536\text{ s}$ so với $136{,}782\text{ s}$ ở đỉnh RSS tương đương $\approx 3{,}51$--$3{,}75\text{ GB}$), và nhanh hơn \textbf{$3{,}73$ lần} trên \texttt{aggregate\_edges} ($1{,}732\text{ s}$ với RSS $246{,}4\text{ MB}$ so với $6{,}461\text{ s}$ và $1.445{,}0\text{ MB}$). Trên tác vụ tổng hợp cạnh ở quy mô toàn phần $100\%$ ($4$ nhân, $35.259$ cạnh từ $70{,}37$ triệu lời gọi chính tắc), \texttt{DuckDB} tiếp tục hoàn tất trong $25{,}713\text{ s}$ thực thi ấm ($t_{\text{init}} = 0{,}333\text{ s}$, đỉnh RSS chỉ $336{,}3\text{ MB}$), nhanh gấp \textbf{$1{,}95$ lần} về $t_{\text{exec}}$ (và gấp $2{,}80$ lần nếu tính cả khởi tạo nguội) đồng thời tiết kiệm bộ nhớ gấp \textbf{$5{,}0$ lần} so với \texttt{PySpark} ($t_{\text{init}} = 22{,}768\text{ s}$, $t_{\text{exec}} = 50{,}158\text{ s}$, đỉnh RSS $1.682{,}0\text{ MB}$).
+    \item \textbf{Giới hạn bộ nhớ $5\text{ GB}$ ở các mức quy mô lớn ($25\%$--$100\%$) và cơ chế dừng an toàn}: \texttt{Pandas} vượt ngưỡng bảo vệ RSS $1{,}15\times$ ($5.888{,}5$--$5.930{,}4\text{ MB} > 5.888{,}0\text{ MB}$) và dừng an toàn với trạng thái \texttt{oom} ở cả $12/12$ ô quét quy mô ngay từ mức $10\%$. Với hai tác vụ telemetry nặng (\texttt{aggregate\_metrics} và \texttt{join\_metrics\_resources\_host} quét hàng trăm triệu bản ghi \texttt{MSRTQps}/\texttt{MSResource}), ở mức $25\%$ \texttt{PySpark} hoàn tất \texttt{aggregate\_metrics} trong $293{,}043\text{ s}$ ($3.753{,}6\text{ MB}$ RSS, $211.972$ dòng) còn ở mức $50\%$ \texttt{DuckDB} hoàn tất phép kết nối ba bảng \texttt{join\_metrics\_resources\_host} trong $266{,}759\text{ s}$ ($4.931{,}95\text{ MB}$ RSS, $422.540$ dòng) khi \texttt{PySpark} chạm trần thời gian $1.800\text{ s}$ (\texttt{timeout}). Tại quy mô $100\%$ dưới ràng buộc $5\text{ GB}$ mỗi worker đơn lẻ, cả \texttt{DuckDB} ($4.985{,}8$--$5.219{,}3\text{ MB}$ RSS) và \texttt{PySpark} ($2.484{,}7$--$4.772{,}0\text{ MB}$ RSS) đều chạm ngưỡng \texttt{timeout} $1.800\text{ s}$ trên hai tác vụ xoay trục/ghép telemetry toàn phần (cũng chính vì vậy trong pipeline sản xuất ở Chương~2, tầng Silver/Gold xử lý cuốn chiếu theo phân vùng và ghi trực tiếp bằng lệnh \texttt{COPY (...) TO Parquet} thay vì vật chất hóa lặp lại 4 lượt trong một worker $5\text{ GB}$). Ngoài ra, biên bản JSON gốc ghi nhận một số ô trung gian của worker \texttt{DuckDB} nhận trạng thái \texttt{oom\_or\_failed} do chạm sát trần $5\text{ GB}$ ($4.783{,}8$--$5.133{,}3\text{ MB}$) hoặc do cảnh báo nạp mô-đun \texttt{runpy} trên luồng \texttt{stderr} khi gọi tiến trình con bị bộ điều phối đánh dấu nghiêm ngặt là lỗi thực thi (như ở các ô \texttt{aggregate\_edges} có RSS thấp $259$--$389\text{ MB}$); toàn bộ các trạng thái này được giữ nguyên minh bạch trong bảng và đồ thị.
+    \item \textbf{Khả năng mở rộng đa nhân (\texttt{core\_scaling} $1 \to 2 \to 4 \to 8$ nhân CPU)}: Trên tác vụ \texttt{aggregate\_edges} toàn phần $100\%$ (Hình~\ref{fig:rq3_scaling}), \texttt{PySpark} thể hiện khả năng mở rộng song song ổn định và gần tuyến tính ở vùng ít nhân: thời gian thực thi ấm giảm từ $107{,}678\text{ s}$ ở $1$ nhân ($1.124{,}5\text{ MB}$ RSS) xuống $54{,}060\text{ s}$ ở $2$ nhân (tăng tốc \textbf{$1{,}992\times$}), $30{,}836\text{ s}$ ở $4$ nhân (\textbf{$3{,}492\times$}) và đạt \textbf{$20{,}605\text{ s}$ ở $8$ nhân (hệ số tăng tốc $5{,}226\times$}, đỉnh RSS tăng lên $2.377{,}3\text{ MB}$). Ở mốc $1$ nhân, \texttt{DuckDB} đạt $72{,}088\text{ s}$ với RSS chỉ $238{,}3\text{ MB}$ (nhanh hơn $1{,}49$ lần so với Spark $1$ nhân), trong khi phép quét nhân trên tác vụ \texttt{join\_metrics\_resources\_host} ở mức $100\%$ vượt ngưỡng $1.800\text{ s}$ trên cả hai động cơ dưới trần RAM $5\text{ GB}$.
+\end{itemize}
+
+\IfFileExists{../reports/tables/rq3_benchmark_summary.tex}{
+    \begin{table}[htbp]
+    \centering
+    \caption{Tổng hợp hiệu năng khởi tạo, thực thi ấm, đỉnh RSS cây tiến trình và trạng thái hoàn thành ở chế độ quét quy mô dữ liệu giữa PySpark, DuckDB và Pandas (RQ3).}
+    \label{tab:rq3_summary}
+    \resizebox{\linewidth}{!}{\input{../reports/tables/rq3_benchmark_summary.tex}}
+    \end{table}
+}{}
+
+\begin{figure}[htbp]
+    \centering
+    \IfFileExists{../reports/figures/rq3_latency_by_fraction.png}{
+        \includegraphics[width=0.96\linewidth]{../reports/figures/rq3_latency_by_fraction.png}
+    }{}
+    \caption{Thời gian thực thi ấm trung vị ($t_{\text{exec}}$) theo tỷ lệ dữ liệu đầu vào trên ba tác vụ chuẩn RQ3.}
+    \label{fig:rq3_latency}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \IfFileExists{../reports/figures/rq3_peak_rss_by_fraction.png}{
+        \includegraphics[width=0.96\linewidth]{../reports/figures/rq3_peak_rss_by_fraction.png}
+    }{}
+    \caption{Đỉnh bộ nhớ RSS toàn cây tiến trình theo tỷ lệ dữ liệu đầu vào (bao gồm tiến trình JVM con của PySpark và các điểm chạm trần bộ nhớ).}
+    \label{fig:rq3_rss}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \IfFileExists{../reports/figures/rq3_core_scaling_speedup.png}{
+        \includegraphics[width=0.88\linewidth]{../reports/figures/rq3_core_scaling_speedup.png}
+    }{}
+    \caption{Hệ số tăng tốc thực thi ấm (\textit{speedup ratio}) khi mở rộng từ 1 lên 2, 4 và 8 nhân CPU trên dữ liệu toàn phần 100\%.}
+    \label{fig:rq3_scaling}
+\end{figure}
+
+\chapter{Đe dọa giá trị hiệu lực và kết luận}
+
+\section{Các đe dọa đối với giá trị hiệu lực (\textit{Threats to Validity})}
+\begin{itemize}
+    \item \textbf{Phạm vi cửa sổ thời gian 12 giờ và tỷ lệ lấy mẫu trace $0{,}5\%$}: Bộ dữ liệu công khai Alibaba \texttt{cluster-trace-microservices-v2021} bao phủ 12 giờ vận hành với tỷ lệ lấy mẫu trace khoảng $0{,}5\%$ (200 phân vùng trọn vẹn theo mã \texttt{traceid} từ bộ CASPER Shuffled v2021~\cite{huye2024}), ngắn hơn cửa sổ nội bộ 7 ngày trong nghiên cứu của Luo và cộng sự~\cite{luo2021} cũng như chuỗi 14 ngày của bộ v2022 trong nghiên cứu của Winchester và cộng sự~\cite{winchester2025}. Sự xuất hiện phổ biến của các nút thiếu cha ($84{,}80\%$ số trace) và đầu mút sentinel ($93{,}53\%$ số trace) là đặc tính cố hữu của dữ liệu công khai; hệ thống khắc phục bằng cách báo cáo song song biến thể \texttt{all\_traces} và \texttt{structurally\_complete} thay vì ngoại suy vượt quá cửa sổ quan sát.
+    \item \textbf{Độ giao cắt không toàn phần giữa các nguồn dữ liệu và tính phi nhân quả}: Tập dịch vụ xuất hiện trong đồ thị lời gọi ($12.662$ dịch vụ, gồm nhiều nút cơ sở dữ liệu và bộ nhớ đệm chạy trên cụm tách biệt~\cite{luo2021}) rộng hơn đáng kể so với tập dịch vụ có chuỗi đo hiệu năng container ($1.303$ dịch vụ, giao cắt $1.049$ dịch vụ tổng quát và $1.047$ dịch vụ trên đồ thị phi tự nối). Tương tự giới hạn phạm vi khi đối chiếu với nghiên cứu trên đồ thị kiến trúc tĩnh mã nguồn mở của Bakhtin và cộng sự~\cite{bakhtin2025} (vốn không đánh giá PageRank và K-core), thứ hạng centrality cao trong RQ1 hay mức giảm sai số RMSE ở bậc đồng trú $C$ trong RQ2 chỉ phản ánh mối liên hệ cấu trúc và giá trị thông tin dự báo quan sát được, không chứng minh quan hệ nhân quả của nghẽn cổ chai khi chưa có thực nghiệm can thiệp.
+    \item \textbf{Dị thường đo lường gốc và bất tương thích mẫu số tài nguyên}: Việc cô lập họ chỉ số \texttt{http\_metric\_suspect} (Alibaba Issue~\#120), loại trừ thời lượng \texttt{mq} âm khỏi thống kê thời gian đáp ứng hai chiều và không lấy hiệu số trực tiếp giữa CPU máy chủ với tổng CPU container (Issue~\#119) bảo vệ tính đúng đắn vật lý của phép đo nhưng giới hạn nhãn dự báo chính về kênh giao tiếp \texttt{providerRPC}.
+    \item \textbf{Giới hạn phần cứng đơn máy trong đánh giá RQ3}: Các phép đo RQ3 phản ánh hiệu năng của \texttt{DuckDB}, \texttt{Pandas} và \texttt{PySpark} \texttt{local[c]} bên trong container đơn máy (15,39~GiB RAM vật lý, ngân sách $5\text{ GB}$ và thời gian tối đa $1.800\text{ s}$ cho mỗi tiến trình worker). Lợi thế tốc độ và bộ nhớ của động cơ nhúng C++ trên các tác vụ vừa một máy chủ không phủ nhận khả năng mở rộng ngang của Apache Spark khi dữ liệu vượt quy mô hàng chục terabyte trên cụm nhiều máy chủ vật lý.
+\end{itemize}
+
+\section{Kết luận và hướng phát triển}
+Đồ án đã thiết kế, kiểm toán và thực thi trọn vẹn hệ thống \textit{Single-Host Hybrid Data Lakehouse} có khả năng tái lập đầu--cuối (hạt giống cố định \texttt{seed = 1217}, đạt đồng thời ba cổng kiểm toán tự động \texttt{T45a}, \texttt{T45b} và \texttt{T45c}) trên dữ liệu Alibaba Microservices v2021:
+\begin{enumerate}
+    \item \textbf{Về cấu trúc phụ thuộc và dịch vụ trọng yếu (RQ1)}: Quy trình chuẩn hóa lời gọi \texttt{Python/PyArrow} kết hợp kiểm chứng cây gọi theo hướng tiếp cận Casper~\cite{huye2024} tái dựng $70.367.228$ lời gọi chính tắc từ $99.716.385$ bản ghi thô. Phép khớp cực đại hợp lý rời rạc trên miền cắt phân vị $99\%$ khẳng định \texttt{Burr XII} ($\mathrm{KS} = 0{,}0255$) mô tả phân phối kích thước call-graph sát hơn rõ rệt so với \texttt{LogNormal}, \texttt{Exponential} và \texttt{Discrete Power-Law}. Đồ thị dịch vụ có mức tập trung tải cao ($\mathrm{Gini} = 0{,}9690$, top-$5\%$ nhận $92{,}75\%$ lời gọi), bền vững khi lọc sang đồ thị phi trạng thái ($\mathrm{Gini} = 0{,}9656$), và cho thấy các dịch vụ có \texttt{PageRank} cao gánh lưu lượng lớn gấp $13{,}49$ lần nhóm cuối nhưng vẫn duy trì độ trễ trung bình thấp hơn.
+    \item \textbf{Về dự báo độ trễ RPC nhân quả (RQ2)}: Trên $627.414$ mẫu Common Cohort, \texttt{Global LightGBM} huấn luyện với hàm mất mát $L_1$ trên thang $\log(1+y)$ khắc phục hoàn toàn hiện tượng khuếch đại ngoại suy hàm mũ của \texttt{Ridge}, đạt $\mathrm{Pooled\ MAE} = 4{,}3230\text{ ms}$ ($\mathrm{sMAPE} = 9{,}08\%$) ở bậc $A$ và $\mathrm{Pooled\ RMSE}$ thấp nhất $28{,}4982\text{ ms}$ ở bậc đồng trú $C$. Thiết kế bậc kiểm soát $A_{\text{id}}$ chứng minh sự cần thiết của việc tách hiệu ứng định danh tĩnh trước khi đánh giá đặc trưng đồ thị, trong khi nhánh mở rộng \texttt{T39} trên $68$ super-services định lượng trung thực độ khó của việc cảnh báo sớm đột biến P95 từ dữ liệu trace lấy mẫu thưa ($\mathrm{P95\ MAE} = 22{,}9643\text{ ms}$, $\mathrm{PR\text{-}AUC} = 0{,}0791$ dưới \texttt{hypothetical\_slo\_threshold}).
+    \item \textbf{Về hiệu năng động cơ xử lý dữ liệu lớn (RQ3)}: Trên các tác vụ đã đối soát khớp tuyệt đối số dòng và checksum, \texttt{DuckDB 2.0.1} đạt độ trễ khởi tạo thấp và tốc độ thực thi đơn máy cao hơn khi dữ liệu nằm trong ngưỡng bộ nhớ worker (nhanh hơn \texttt{PySpark} $3{,}73$--$8{,}10$ lần ở mức $10\%$ và $1{,}95$ lần ở mức $100\%$ tổng hợp cạnh với mức tiêu thụ RAM bằng $1/5$), \texttt{PySpark 4.1.4} chứng minh khả năng mở rộng đa luồng ổn định ($5{,}226\times$ tại $8$ nhân) cùng kiểm soát bộ nhớ bền bỉ hơn trên một số phân đoạn trung gian, còn \texttt{Pandas 2.3.3} không phù hợp để nạp trực tiếp bảng telemetry hàng trăm triệu dòng.
+\end{enumerate}
+
+Trong các nghiên cứu tiếp theo, khung Lakehouse này có thể mở rộng theo ba hướng: (i) đối sánh trực tiếp hiệu ứng tiến hóa đồ thị nhiều ngày trên bộ Alibaba v2022 (14 ngày)~\cite{winchester2025} bằng các mô hình thích nghi trực tuyến khử trượt phân phối mức nền; (ii) tích hợp hồi quy phân vị trực tiếp (\textit{quantile regression}) cho bài toán dự báo biên độ đuôi P95 trên các hệ thống có tỷ lệ lấy mẫu trace dày hơn; và (iii) mở rộng bộ kiểm chuẩn RQ3 sang kiến trúc cụm nhiều nút vật lý để xác định điểm giao cắt hiệu năng giữa động cơ nhúng đơn máy và khung tính toán phân tán.
+
+\begin{thebibliography}{9}
+
+\bibitem{luo2021}
+Shutian Luo, Huanle Xu, Chengzhi Lu, Kejiang Ye, Guoyao Xu, Liping Zhang, Yu Ding, Jian He, and Chengzhong Xu.
+\textit{Characterizing Microservice Dependency and Performance: Alibaba Trace Analysis}.
+In \textit{Proceedings of the ACM Symposium on Cloud Computing (SoCC '21)}, pp.~412--426, 2021.
+DOI: \href{https://doi.org/10.1145/3472883.3487003}{10.1145/3472883.3487003}.
+
+\bibitem{huye2024}
+Darby Huye, Lan Liu, and Raja R. Sambasivan.
+\textit{Systemizing and Mitigating Topological Inconsistencies in Alibaba's Microservice Call-Graph Datasets}.
+In \textit{Proceedings of the 15th ACM/SPEC International Conference on Performance Engineering (ICPE '24)}, 2024.
+DOI: \href{https://doi.org/10.1145/3629526.3645043}{10.1145/3629526.3645043}.
+Bộ dữ liệu CASPER Shuffled v2021: \href{https://doi.org/10.7910/DVN/RXIC9Z}{doi:10.7910/DVN/RXIC9Z}.
+
+\bibitem{winchester2025}
+Giles Winchester, George Parisis, Guoyao Xu, and Luc Berthouze.
+\textit{Complexity at Scale: A Quantitative Analysis of an Alibaba Microservice Deployment}.
+Preprint \href{https://arxiv.org/abs/2504.13141}{arXiv:2504.13141}, 2025.
+
+\bibitem{bakhtin2025}
+Alexander Bakhtin, Matteo Esposito, Valentina Lenarduzzi, and Davide Taibi.
+\textit{Network Centrality as a New Perspective on Microservice Architecture}.
+In \textit{Proceedings of the 2025 IEEE 22nd International Conference on Software Architecture (ICSA)}, 2025.
+Preprint \href{https://arxiv.org/abs/2501.13520}{arXiv:2501.13520}.
+
+\end{thebibliography}
+
 \end{document}

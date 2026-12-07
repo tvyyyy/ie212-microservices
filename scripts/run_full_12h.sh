@@ -107,7 +107,8 @@ python scripts/run_benchmark.py \
   --figures-dir reports/figures \
   --fractions 0.1 0.25 0.5 1.0 \
   --scaling-cores 1 2 4 8 \
-  --memory-limit-gb 5 \
+  --memory-limit-gb 6 \
+  --timeout-sec 7200 \
   --scope-note full_12h_production
 
 rm -rf "${TMPDIR:?}"/* .tmp
