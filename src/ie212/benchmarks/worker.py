@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
+import gc
 import json
 import os
 from pathlib import Path
@@ -73,6 +75,18 @@ def _emit_result(payload: Mapping[str, Any], result_json_path: str | None) -> No
     print("\n" + RESULT_PREFIX + encoded, flush=True)
 
 
+def _cleanup_spark_between_runs(handle: Any, settle_sec: float = 0.5) -> None:
+    """Give ContextCleaner time to release shuffle blocks outside the timed run."""
+    gc.collect()
+    with suppress(Exception):
+        handle.catalog.clearCache()
+    for attempt in range(2):
+        if attempt and settle_sec > 0:
+            time.sleep(settle_sec)
+        with suppress(Exception):
+            handle._jvm.System.gc()
+
+
 def run_worker(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     inputs_raw = Path(args.inputs_json)
@@ -109,6 +123,8 @@ def run_worker(argv: Sequence[str] | None = None) -> int:
 
         for _ in range(max(0, int(args.warmup_runs))):
             execute_workload(engine=args.engine, workload=workload, handle=handle, inputs=inputs)
+            if args.engine == "spark":
+                _cleanup_spark_between_runs(handle)
 
         durations: list[float] = []
         last_res: dict[str, Any] = {}
@@ -121,6 +137,8 @@ def run_worker(argv: Sequence[str] | None = None) -> int:
                 inputs=inputs,
             )
             durations.append(time.perf_counter() - t0)
+            if args.engine == "spark":
+                _cleanup_spark_between_runs(handle)
 
         t_med, t_iqr = _quantile_iqr(durations)
         payload = {

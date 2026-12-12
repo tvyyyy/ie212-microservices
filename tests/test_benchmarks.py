@@ -8,6 +8,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pandas as pd
 import pyarrow as pa
@@ -23,9 +26,11 @@ from ie212.benchmarks import (
     sample_spill_dir_mb,
 )
 from ie212.benchmarks.runner import (
+    _extract_fatal_jvm_banner,
     _parse_worker_stdout_fallback,
     _render_rq3_figures,
     _run_isolated_worker_cell,
+    detect_storage_backend,
 )
 from ie212.benchmarks.worker import RESULT_PREFIX as WORKER_RESULT_PREFIX, run_worker
 from ie212.benchmarks.workloads import (
@@ -229,7 +234,8 @@ def test_worker_result_json_and_interleaved_noisy_stdout_ipc(
             )
             return ("", "Out of Memory Error")
 
-    monkeypatch.setattr(runner_mod.subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(runner_mod, "_start_worker", _FakePopen)
+    monkeypatch.setattr(runner_mod, "_worker_tree_active", lambda proc: False)
 
     _FakePopen.mode = "json_file_with_noisy_stdout"
     cell_ok = _run_isolated_worker_cell(
@@ -281,6 +287,444 @@ def test_worker_result_json_and_interleaved_noisy_stdout_ipc(
     assert cell_fail["status"] == "oom_or_failed"
     assert cell_fail["spill_mb"] == "NA"
     assert "Out of Memory Error" in cell_fail["reason"]
+
+
+def test_spark_builder_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ie212.benchmarks.workloads as workloads
+
+    builder = Mock()
+    builder.appName.return_value = builder.master.return_value = builder.config.return_value = builder
+    monkeypatch.setitem(sys.modules, "pyspark.sql", SimpleNamespace(SparkSession=SimpleNamespace(builder=builder)))
+    monkeypatch.setattr(workloads, "detect_java_major_version", lambda: (17, ""))
+    for key in ("IE212_BENCH_SPILL_DIR", "IE212_BENCH_WORKER_TMP", "TMPDIR", "SPARK_LOCAL_DIRS"):
+        monkeypatch.delenv(key, raising=False)
+    init_engine("spark", cores=1, memory_limit_gb=1)
+    settings = dict(call.args for call in builder.config.call_args_list)
+    assert settings["spark.sql.shuffle.partitions"] == "128"
+    assert settings["spark.cleaner.periodicGC.interval"] == "2min"
+    for key in ("cleaner.referenceTracking", "cleaner.referenceTracking.blocking",
+                "cleaner.referenceTracking.blocking.shuffle", "shuffle.checksum.enabled",
+                "shuffle.detectCorrupt", "sql.adaptive.enabled", "sql.adaptive.coalescePartitions.enabled"):
+        assert settings[f"spark.{key}"] == "true"
+    for key in ("ui.retainedJobs", "ui.retainedStages", "sql.ui.retainedExecutions"):
+        assert settings[f"spark.{key}"] == "1"
+    for key in ("io.compression.codec", "shuffle.sort.bypassMergeThreshold", "file.transferTo",
+                "driver.extraJavaOptions"):
+        assert f"spark.{key}" not in settings
+
+
+def test_spark_cleanup_outside_timer(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ie212.benchmarks.worker as worker
+
+    events = []
+    handle = Mock()
+    handle.catalog.clearCache.side_effect = lambda: events.append("clear")
+    handle._jvm.System.gc.side_effect = lambda: events.append("jvm")
+    monkeypatch.setattr(worker, "gc", SimpleNamespace(collect=lambda: events.append("gc")))
+    monkeypatch.setattr(worker, "time", SimpleNamespace(
+        perf_counter=lambda: events.append("clock") or len(events),
+        sleep=lambda seconds: events.append(seconds),
+    ))
+    monkeypatch.setattr(worker, "detect_java_major_version", lambda: (17, ""))
+    monkeypatch.setattr(worker, "init_engine", lambda *a, **kw: handle)
+    monkeypatch.setattr(worker, "close_engine", lambda *a: None)
+    monkeypatch.setattr(worker, "execute_workload", lambda **kw: events.append("run") or {})
+    assert run_worker(["--engine", "spark", "--workload", "aggregate_edges",
+                       "--inputs-json", "{}", "--warmup-runs", "2", "--timed-runs", "2"]) == 0
+    cleanup = ["gc", "clear", "jvm", 0.5, "jvm"]
+    assert events == ["clock", "clock"] + (["run"] + cleanup) * 2 + (["clock", "run", "clock"] + cleanup) * 2
+    handle.catalog.clearCache.side_effect = RuntimeError()
+    handle._jvm.System.gc.side_effect = RuntimeError()
+    worker._cleanup_spark_between_runs(handle, settle_sec=0)
+    assert events[-1] == "gc"
+    assert handle._jvm.System.gc.call_count == 10
+
+
+def test_spark_storage_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mounts = tmp_path / "mounts"
+    root = tmp_path.resolve().as_posix().replace(" ", r"\040")
+    mounts.write_text(
+        f"dev {root}/data/sub ext4 rw 0 0\n"
+        f"dev {root}/data 9p rw 0 0\n"
+        fr"dev {root}/a\040b zfs rw 0 0" "\n"
+        f"dev {root} overlay rw 0 0\nbad\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert detect_storage_backend(tmp_path / "data/sub/spill", mounts) == "container_linux_filesystem"
+    assert detect_storage_backend(tmp_path / "data", mounts) == "host_bind_mount_drvfs"
+    assert detect_storage_backend(tmp_path / "database", mounts) == "container_linux_filesystem"
+    assert detect_storage_backend(tmp_path / "a b", mounts) == "other:zfs"
+    assert detect_storage_backend(tmp_path, tmp_path / "missing") == "unknown"
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert detect_storage_backend(tmp_path, mounts) == "unknown"
+
+
+@pytest.fixture
+def spark_cell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Run a small Python child in place of Spark, retaining real subprocess I/O."""
+    import ie212.benchmarks.runner as runner
+
+    popen = subprocess.Popen
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(runner, "detect_storage_backend", lambda root: "test_storage")
+
+    def run(script, **options):
+        def launch(cmd, **kwargs):
+            if cmd[0] != sys.executable:
+                return popen(cmd, **kwargs)
+            assert kwargs["start_new_session"] == (os.name == "posix")
+            run.proc = popen([sys.executable, "-S", "-c", script, cmd[-1]], **kwargs)
+            return run.proc
+
+        monkeypatch.setattr(subprocess, "Popen", launch)
+        result = _run_isolated_worker_cell(
+            engine="spark", workload="aggregate_edges", fraction=1, cores=1,
+            memory_limit_gb=1, warmup_runs=0, timed_runs=1, timeout_seconds=5,
+            inputs_json_path=tmp_path / "inputs.json", mode="size_scaling", **options,
+        )
+        assert result["spark_shuffle_storage"] == "test_storage"
+        return result
+
+    return run
+
+
+def test_spark_streamed_crash_logs(tmp_path: Path, spark_cell) -> None:
+    out, err = tmp_path / "logs/out", tmp_path / "logs/err"
+    message = "begin " + "x" * 3000 + "[Errno 111] Connection refused"
+    payload = json.dumps({"status": "failed", "error": message})
+    result = spark_cell(
+        "import sys, os\n"
+        f"assert os.path.samestat(os.fstat(1), os.stat({str(out)!r}))\n"
+        f"assert os.path.samestat(os.fstat(2), os.stat({str(err)!r}))\n"
+        "print('# A fatal error has been detected')\n"
+        "print('# SIGSEGV in libjvm', file=sys.stderr)\n"
+        f"open(sys.argv[1], 'w').write({payload!r})\n"
+        "sys.exit(1)", stdout_log_path=out, stderr_log_path=err,
+    )
+    assert result["status"] == "oom_or_failed"
+    banner = _extract_fatal_jvm_banner(out.read_text(), err.read_text())
+    assert "A fatal error" in banner and "SIGSEGV" in banner
+    assert banner in result["reason"] and "begin " in result["reason"]
+    assert result["reason"].endswith("[Errno 111] Connection refused")
+    assert len(result["reason"]) <= 2000
+
+
+def test_spark_streamed_stdout_fallback(tmp_path: Path, spark_cell) -> None:
+    result = spark_cell(
+        "print('noise\\n' * 1000)\n"
+        f"print({RESULT_PREFIX!r} + '{{\"status\":\"ok\",\"row_count\":42}}')\n"
+        "print('noise\\n' * 1000)",
+        stdout_log_path=tmp_path / "out",
+    )
+    assert result["status"] == "ok" and result["row_count"] == 42
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("message", [
+    "Picked up JAVA_TOOL_OPTIONS: -XX:ErrorFile=/logs/hs_err_pid%p.log",
+    "Warning: SIGSEGV handler modified!",
+    "Picked up JAVA_TOOL_OPTIONS: -Djava.io.tmpdir=/tmp/SIGSEGV-repro",
+    "# SIGSEGV-repro/hs_err_pid1234.txt",
+    "#  SIGBUS-repro/config.txt",
+    pytest.param(
+        "x" * 2100 + "\nPicked up JAVA_TOOL_OPTIONS: -XX:ErrorFile=/tmp/"
+        + "#SIGSEGV repro/hs_err_pid%p.log".ljust(999),
+        id="tail-boundary",
+    ),
+    "/logs/hs_err_pid1234.txt",
+])
+def test_spark_nonfatal_output(tmp_path: Path, spark_cell, stream: bool, message: str) -> None:
+    result = spark_cell(
+        "import sys\n"
+        f"print({message!r}, file=sys.stderr)\n"
+        "open(sys.argv[1], 'w').write('{\"status\":\"ok\",\"row_count\":42}')",
+        stderr_log_path=tmp_path / "err" if stream else None,
+    )
+    assert result["status"] == "ok" and result["row_count"] == 42
+
+
+@pytest.mark.parametrize("path", ["/logs/hs_err_pid123.log", "/tmp/hs_err_pid25", "/logs/hs_err_pid1234.txt"])
+def test_spark_crash_report_filename(path: str) -> None:
+    assert path in _extract_fatal_jvm_banner("", f"# {path}")
+    assert not _extract_fatal_jvm_banner("", f"-XX:ErrorFile={path}")
+
+
+@pytest.mark.parametrize("line", [
+    "#  SIGSEGV (0xb)", "#  SIGBUS", "An error report file with more information is saved as:",
+])
+def test_spark_fatal_banner(line: str) -> None:
+    assert _extract_fatal_jvm_banner(line, "") == line
+
+
+def test_spark_report_on_nonzero_exit(spark_cell) -> None:
+    result = spark_cell(
+        "import sys\n"
+        "print('# /tmp/hs_err_pid25', file=sys.stderr)\n"
+        "open(sys.argv[1], 'w').write('{\"status\":\"ok\"}')\n"
+        "sys.exit(1)"
+    )
+    assert result["status"] == "oom_or_failed"
+    assert "/tmp/hs_err_pid25" in result["reason"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_spark_crash_overrides_success(tmp_path: Path, spark_cell, stream: bool) -> None:
+    result = spark_cell(
+        "import sys\n"
+        "print('noise\\n' * 1000)\n"
+        "print('# A fatal error has been detected')\n"
+        "print('# SIGSEGV in libjvm')\n"
+        "print('noise\\n' * 1000)\n"
+        "open(sys.argv[1], 'w').write('{\"status\":\"ok\"}')",
+        stdout_log_path=tmp_path / "out" if stream else None,
+    )
+    assert result["status"] == "oom_or_failed"
+    assert "SIGSEGV" in result["reason"]
+    assert len(result["reason"]) <= 2000
+
+
+@pytest.mark.parametrize("trigger", ["stop", "disk"])
+def test_spark_worker_limits(tmp_path: Path, spark_cell, trigger: str) -> None:
+    flag = tmp_path / "STOP"
+    if trigger == "stop":
+        flag.touch()
+    result = spark_cell(
+        "import os, time, sys\n"
+        "print('# SIGBUS hs_err_pid123.log', flush=True)\n"
+        "open(sys.argv[1], 'w').write('{\"status\":\"failed\",\"error\":\"Connection refused\"}')\n"
+        "root = os.environ['IE212_BENCH_WORKER_TMP']\n"
+        "open(os.path.join(root, 'shuffle_1.data'), 'wb').write(b'x' * 128)\n"
+        "time.sleep(10)", stop_flag_path=flag,
+        max_spill_dir_gb=128 / 1024**3 if trigger == "disk" else None,
+    )
+    assert result["status"] == "oom_or_failed"
+    assert ("Stop flag" if trigger == "stop" else "max_spill_dir_gb") in result["reason"]
+    assert "SIGBUS" in result["reason"] and "Connection refused" in result["reason"]
+    assert not list(tmp_path.glob("ie212_cell_*"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX process groups")
+def test_spark_stop_kills_process_group(tmp_path: Path, spark_cell) -> None:
+    flag = tmp_path / "STOP"
+    result = spark_cell(
+        "import os, signal, subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-S', '-c', 'import time; time.sleep(10)'])\n"
+        "def reap(*args):\n"
+        "    child.wait()\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, reap)\n"
+        f"with open({str(flag)!r}, 'w') as f: print(os.getpid(), child.pid, file=f)\n"
+        "signal.pause()", stop_flag_path=flag, stdout_log_path=tmp_path / "out",
+        stderr_log_path=tmp_path / "err",
+    )
+    assert result["status"] == "oom_or_failed" and "Stop flag" in result["reason"]
+    worker, descendant = map(int, flag.read_text().split())
+    for pid in (worker, descendant):
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_spark_interrupt_reaps_before_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ie212.benchmarks.runner as runner
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    proc = Mock(pid=123)
+    proc.communicate.side_effect = KeyboardInterrupt
+    monkeypatch.setattr(runner, "_start_worker", Mock(return_value=proc))
+    monkeypatch.setattr(runner, "_worker_tree_active", lambda proc: False)
+    actions = []
+    monkeypatch.setattr(runner, "_terminate_worker_tree", lambda child: actions.append(("kill", child)))
+    proc.wait.side_effect = lambda timeout: actions.append(("wait", bool(list(tmp_path.glob("ie212_cell_*")))))
+    with pytest.raises(KeyboardInterrupt):
+        _run_isolated_worker_cell(
+            engine="spark", workload="aggregate_edges", fraction=1, cores=1,
+            memory_limit_gb=1, warmup_runs=0, timed_runs=1, timeout_seconds=5,
+            inputs_json_path=tmp_path / "inputs.json", mode="size_scaling",
+        )
+    assert actions == [("kill", proc), ("wait", True)]
+    assert not list(tmp_path.glob("ie212_cell_*"))
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_spark_exit_during_disk_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, denied: bool) -> None:
+    import ie212.benchmarks.runner as runner
+
+    exited = threading.Event()
+    proc = Mock(pid=123, returncode=0)
+    proc.poll.return_value = None
+
+    def scan(root, *, spark_temp_only=False):
+        if spark_temp_only:
+            return 0
+        proc.poll.return_value = 0
+        exited.set()
+        return 1024**3
+
+    def communicate(timeout):
+        assert exited.wait(timeout)
+        return None, None
+
+    proc.communicate.side_effect = communicate
+    terminated = []
+
+    def terminate(child):
+        terminated.append((child, bool(list(tmp_path.glob("ie212_cell_*")))))
+        if denied:
+            raise PermissionError("termination denied")
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(runner, "_start_worker", Mock(return_value=proc))
+    monkeypatch.setattr(runner, "_worker_tree_active", lambda proc: False)
+    monkeypatch.setattr(runner, "_directory_bytes", scan)
+    monkeypatch.setattr(runner, "_terminate_worker_tree", terminate)
+    monkeypatch.setattr(runner, "sample_process_tree_rss_mb", lambda pid: 10)
+    options = dict(
+        engine="spark", workload="aggregate_edges", fraction=1, cores=1,
+        memory_limit_gb=1, warmup_runs=0, timed_runs=1, timeout_seconds=5,
+        inputs_json_path=tmp_path / "inputs.json", mode="size_scaling",
+        stdout_log_path=tmp_path / "out", stderr_log_path=tmp_path / "err", max_spill_dir_gb=0.5,
+    )
+    if denied:
+        with pytest.raises(PermissionError, match="termination denied"):
+            _run_isolated_worker_cell(**options)
+        assert list(tmp_path.glob("ie212_cell_*"))
+        return
+    result = _run_isolated_worker_cell(**options)
+    assert "max_spill_dir_gb" in result["reason"]
+    assert terminated == [(proc, True)]
+    assert not list(tmp_path.glob("ie212_cell_*"))
+
+
+def test_spark_orphan_gone_before_cleanup(tmp_path: Path, spark_cell, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ie212.benchmarks.runner as runner
+
+    ready, release = tmp_path / "ready", tmp_path / "release"
+    child = (
+        "import os, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"with open({str(ready)!r}, 'w') as f: print(os.getpid(), file=f)\n"
+        "time.sleep(12)"
+    )
+    observed = []
+
+    def alive():
+        pid = int(ready.read_text())
+        if os.name == "nt":
+            import _winapi
+
+            try:
+                handle = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+            except OSError as exc:
+                if exc.winerror == 87:  # PID no longer exists
+                    return False
+                raise
+            try:
+                return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+            finally:
+                _winapi.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def scan(root, *, spark_temp_only=False):
+        if spark_temp_only or not ready.exists():
+            return 0
+        release.touch()
+        spark_cell.proc.wait(timeout=3)
+        observed.append((spark_cell.proc.returncode, alive()))
+        return 1024**3
+
+    rmtree = runner.shutil.rmtree
+
+    def cleanup(path, **kwargs):
+        observed.append((spark_cell.proc.returncode, alive()))
+        rmtree(path, **kwargs)
+
+    monkeypatch.setattr(runner, "_directory_bytes", scan)
+    monkeypatch.setattr(runner.shutil, "rmtree", cleanup)
+    result = spark_cell(
+        "import os, subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-S', '-c', {child!r}])\n"
+        f"while not os.path.exists({str(release)!r}): time.sleep(0.01)",
+        stdout_log_path=tmp_path / "out", stderr_log_path=tmp_path / "err", max_spill_dir_gb=0.5,
+    )
+    assert "max_spill_dir_gb" in result["reason"]
+    assert observed == [(0, True), (0, False)]
+
+
+def test_spark_slow_disk_does_not_block_rss(spark_cell, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ie212.benchmarks.runner as runner
+
+    scanning, sampled = threading.Event(), threading.Event()
+    scans = []
+
+    def slow_scan(root, *, spark_temp_only=False):
+        if not spark_temp_only:
+            scanning.set()
+            scans.append(sampled.wait(0.4))
+            scanning.clear()
+            return 1024**3
+        return 0
+
+    def rss(pid):
+        if scanning.is_set():
+            sampled.set()
+        return 10
+
+    monkeypatch.setattr(runner, "_directory_bytes", slow_scan)
+    monkeypatch.setattr(runner, "sample_process_tree_rss_mb", rss)
+    result = spark_cell("import time; time.sleep(3)", max_spill_dir_gb=0.5)
+    assert scans == [True]
+    assert "max_spill_dir_gb" in result["reason"]
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_spark_spill_throttled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout: bool) -> None:
+    import ie212.benchmarks.runner as runner
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    event = Mock()
+    event.is_set.return_value = False
+    event.wait.side_effect = lambda delay: delay == 0.5 and event.wait.call_count == 3
+    monkeypatch.setattr(runner, "threading", SimpleNamespace(
+        Lock=threading.Lock,
+        Event=lambda: event,
+        Thread=lambda target, daemon: SimpleNamespace(start=target, join=lambda: None),
+    ))
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: 0))
+    proc = Mock(pid=123, returncode=0)
+    proc.poll.side_effect = [None] * 43 + [0]
+    output = (RESULT_PREFIX + '{"status":"ok"}', "")
+    if timeout:
+        error = "x" * 3000 + "[Errno 111] Connection refused"
+        output = (RESULT_PREFIX + json.dumps({"status": "failed", "error": error}), "# SIGSEGV")
+    proc.communicate.side_effect = [subprocess.TimeoutExpired("worker", 5), output] if timeout else [output]
+    monkeypatch.setattr(runner, "_start_worker", Mock(return_value=proc))
+    monkeypatch.setattr(runner, "_worker_tree_active", lambda proc: False)
+    terminate = Mock()
+    monkeypatch.setattr(runner, "_terminate_worker_tree", terminate)
+    rss = Mock(return_value=10)
+    spill = Mock(side_effect=[0, 2, 1, 0])
+    monkeypatch.setattr(runner, "sample_process_tree_rss_mb", rss)
+    monkeypatch.setattr(runner, "sample_spill_dir_mb", spill)
+    result = _run_isolated_worker_cell(
+        engine="spark", workload="aggregate_edges", fraction=1, cores=1,
+        memory_limit_gb=1, warmup_runs=0, timed_runs=1, timeout_seconds=5,
+        inputs_json_path=tmp_path / "inputs.json", mode="size_scaling",
+    )
+    assert "spark_shuffle_storage" in result
+    assert rss.call_count == 42
+    assert spill.call_count == 4  # Before launch, at 0.5 and 1.0 seconds, and after exit.
+    assert [call.args[0] for call in event.wait.call_args_list] == [0.5] * 3 + [0.025] * 41
+    if timeout:
+        terminate.assert_called_once_with(proc)
+        assert result["status"] == "timeout"
+        assert "Exceeded 5s" in result["reason"] and "SIGSEGV" in result["reason"]
+        assert result["reason"].endswith("Connection refused") and len(result["reason"]) <= 2000
+    else:
+        assert result["status"] == "ok" and result["spill_mb"] == 2
 
 
 def test_sample_spill_dir_mb_duckdb_and_spark_block_filtering(tmp_path: Path) -> None:
@@ -942,7 +1386,8 @@ def test_adversarial_edge_cases_nullable_bool_negative_ts_nan_icpu_and_spark_env
             _ = timeout
             return ("", "")
 
-    monkeypatch.setattr(runner_mod.subprocess, "Popen", _EnvInspectPopen)
+    monkeypatch.setattr(runner_mod, "_start_worker", _EnvInspectPopen)
+    monkeypatch.setattr(runner_mod, "_worker_tree_active", lambda proc: False)
     res_cell = _run_isolated_worker_cell(
         engine="spark",
         workload="aggregate_metrics",

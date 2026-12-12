@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import ExitStack, suppress
 import csv
 import ctypes
 from ctypes import wintypes
@@ -11,11 +12,14 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, Mapping, Sequence
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -187,14 +191,17 @@ def sample_spill_dir_mb(spill_root: Path, engine: str) -> float:
     """
     if engine not in ("duckdb", "spark"):
         return 0.0
-    root = Path(spill_root)
+    return _directory_bytes(spill_root, spark_temp_only=engine == "spark") / 1024**2
+
+
+def _directory_bytes(root: Path, *, spark_temp_only: bool = False) -> int:
     if not root.is_dir():
-        return 0.0
+        return 0
     total_bytes = 0
     try:
         for dirpath, _dirnames, filenames in os.walk(root):
             for fname in filenames:
-                if engine == "spark" and not (
+                if spark_temp_only and not (
                     fname.startswith("temp_local_") or fname.startswith("temp_shuffle_")
                 ):
                     continue
@@ -203,8 +210,147 @@ def sample_spill_dir_mb(spill_root: Path, engine: str) -> float:
                 except OSError:
                     continue
     except OSError:
-        return 0.0
-    return float(total_bytes) / (1024.0 * 1024.0)
+        return 0
+    return total_bytes
+
+
+def detect_storage_backend(path: Path, mounts_file: Path = Path("/proc/mounts")) -> str:
+    """Classify the deepest mount containing the spill directory."""
+    if not sys.platform.startswith("linux"):
+        return "unknown"
+    try:
+        target = path.resolve().as_posix()
+        mounts = mounts_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "unknown"
+    best = ""
+    fs = ""
+    for line in mounts.splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        mount = fields[1].replace(r"\040", " ").replace(r"\011", "\t")
+        mount = mount.replace(r"\012", "\n").replace(r"\134", "\\")
+        if len(mount) >= len(best) and (target == mount or target.startswith(mount.rstrip("/") + "/")):
+            best, fs = mount, fields[2]
+    if fs in {"ext4", "ext3", "ext2", "xfs", "btrfs", "overlay", "tmpfs"}:
+        return "container_linux_filesystem"
+    if fs in {"9p", "drvfs", "fuse", "fuseblk", "virtiofs", "cifs", "smb3"}:
+        return "host_bind_mount_drvfs"
+    return f"other:{fs}" if fs else "unknown"
+
+
+_HOTSPOT_FATAL = re.compile(
+    r"^[ \t]*(?:#[ \t]*(A fatal error has been detected\b|(?:SIGSEGV|SIGBUS)(?=\s|$))"
+    r"|#?[ \t]*(An error report file with more information is saved as:))",
+    re.MULTILINE,
+)
+
+
+def _collect_jvm_markers(text: str, hits: dict[str, str]) -> None:
+    for line in text.splitlines():
+        match = _HOTSPOT_FATAL.match(line)
+        if match:
+            hits.setdefault(match.group(1) or match.group(2), line.strip()[:220])
+        elif "hs_err_pid" in line and "-XX:ErrorFile=" not in line and "JAVA_TOOL_OPTIONS" not in line:
+            report = re.search(r"\bhs_err_pid\d+\b", line)
+            if report:
+                start = max(0, report.start() - 40)
+                hits.setdefault("hs_err_pid", line[start:start + 220].strip())
+
+
+def _extract_fatal_jvm_banner(
+    stdout: str, stderr: str, *, markers: dict[str, str] | None = None, success: bool = False
+) -> str:
+    hits = dict(markers or {})
+    _collect_jvm_markers(stdout, hits)
+    _collect_jvm_markers(stderr, hits)
+    if success and hits.keys() <= {"hs_err_pid"}:
+        return ""
+    return "\n".join(dict.fromkeys(hits.values()))
+
+
+def _start_worker(cmd, *, stack: ExitStack, **kwargs) -> subprocess.Popen:
+    if os.name == "posix":
+        return subprocess.Popen(cmd, **kwargs)
+
+    # Assign before any worker code can spawn descendants. Popen closes the thread handle.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    job = wintypes.HANDLE(kernel.CreateJobObjectW(None, None))
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    stack.callback(kernel.CloseHandle, job)
+    proc = subprocess.Popen(cmd, creationflags=0x00000004, **kwargs)  # CREATE_SUSPENDED
+    try:
+        handle = wintypes.HANDLE(int(proc._handle))
+        if not kernel.AssignProcessToJobObject(job, handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        proc._worker_job = job
+        status = ctypes.windll.ntdll.NtResumeProcess(handle)
+        if status:
+            raise OSError(f"NtResumeProcess failed: {status:#x}")
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    return proc
+
+
+def _job_pids(job) -> list[int]:
+    # JobObjectBasicProcessIdList starts with two DWORD counts, then ULONG_PTR IDs.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    capacity = 16
+    while True:
+        buffer = ctypes.create_string_buffer(8 + capacity * ctypes.sizeof(ctypes.c_size_t))
+        if kernel.QueryInformationJobObject(job, 3, buffer, len(buffer), None):
+            count = wintypes.DWORD.from_buffer(buffer, 4).value
+            return list((ctypes.c_size_t * count).from_buffer(buffer, 8))
+        if ctypes.get_last_error() != 234:  # ERROR_MORE_DATA
+            raise ctypes.WinError(ctypes.get_last_error())
+        capacity *= 2
+
+
+def _worker_tree_active(proc: subprocess.Popen) -> bool:
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    return bool(_job_pids(proc._worker_job))
+
+
+def _terminate_worker_tree(proc: subprocess.Popen) -> None:
+    if os.name == "posix":
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+            time.sleep(0.5)
+            os.killpg(proc.pid, signal.SIGKILL)
+    else:
+        import _winapi
+
+        # Job accounting can reach zero before the process handles signal exit.
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        with ExitStack() as stack:
+            handles = []
+            for pid in _job_pids(proc._worker_job):
+                try:
+                    handle = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+                except OSError as exc:
+                    if exc.winerror == 87:  # Already gone
+                        continue
+                    raise
+                stack.callback(_winapi.CloseHandle, handle)
+                handles.append(handle)
+            if not kernel.TerminateJobObject(proc._worker_job, 1):
+                raise ctypes.WinError(ctypes.get_last_error())
+            deadline = time.monotonic() + 5
+            for handle in handles:
+                remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                if _winapi.WaitForSingleObject(handle, remaining) == _winapi.WAIT_TIMEOUT:
+                    raise TimeoutError(f"Worker job {proc.pid} did not exit")
 
 
 def _parse_worker_stdout_fallback(stdout: str | None) -> dict[str, Any] | None:
@@ -221,6 +367,29 @@ def _parse_worker_stdout_fallback(stdout: str | None) -> dict[str, Any] | None:
     return parsed
 
 
+def _read_worker_log(
+    path: Path, hits: dict[str, str], *, parse_result: bool = False
+) -> tuple[str, dict[str, Any] | None]:
+    """Retain diagnostics and stdout fallback without loading the entire log."""
+    head = tail = ""
+    result = None
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            _collect_jvm_markers(line, hits)
+            if parse_result and RESULT_PREFIX in line:
+                parsed = _parse_worker_stdout_fallback(line)
+                if parsed is not None:
+                    result = parsed
+            if len(head) < 2000:
+                take = 2000 - len(head)
+                head += line[:take]
+                line = line[take:]
+            tail = (tail + line[-1000:])[-1000:]
+    if tail:
+        head += "\n" + tail
+    return head, result
+
+
 def _run_isolated_worker_cell(
     *,
     engine: str,
@@ -233,6 +402,10 @@ def _run_isolated_worker_cell(
     timeout_seconds: int,
     inputs_json_path: Path,
     mode: str,
+    stdout_log_path: Path | None = None,
+    stderr_log_path: Path | None = None,
+    max_spill_dir_gb: float | None = None,
+    stop_flag_path: Path | None = None,
 ) -> dict[str, Any]:
     env = dict(os.environ)
     src_path = str(Path(__file__).resolve().parents[2])
@@ -279,59 +452,123 @@ def _run_isolated_worker_cell(
     peak_spill_mb = 0.0
     oom_killed = False
     timed_out = False
+    stop_reason = ""
     stdout = ""
     stderr = ""
     returncode: int | None = None
 
-    try:
-        proc = subprocess.Popen(
+    stop_evt = threading.Event()
+    pollers = []
+    with ExitStack() as logs:
+        safe_to_remove = True
+
+        @logs.callback
+        def _cleanup() -> None:
+            if safe_to_remove:
+                shutil.rmtree(cell_tmp_dir, ignore_errors=True)
+        storage = detect_storage_backend(spill_root) if engine == "spark" else None
+        for path in (stdout_log_path, stderr_log_path):
+            if path is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+        peak_spill_mb = sample_spill_dir_mb(spill_root, engine)
+        proc = _start_worker(
             cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stack=logs,
+            stdout=logs.enter_context(stdout_log_path.open("wb")) if stdout_log_path else subprocess.PIPE,
+            stderr=logs.enter_context(stderr_log_path.open("wb")) if stderr_log_path else subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=os.name == "posix",
             env=env,
         )
-        peak_rss_mb = sample_process_tree_rss_mb(proc.pid)
-        peak_spill_mb = sample_spill_dir_mb(spill_root, engine)
-        rss_cap_mb = (
-            float(memory_limit_gb) * 1024.0 * 1.15
-            if engine == "pandas" and int(memory_limit_gb) >= 1
-            else None
-        )
-        stop_evt = threading.Event()
+        safe_to_remove = False
+        terminate_lock = threading.Lock()
+        terminated = False
+        termination_error = None
 
-        def _poll_rss() -> None:
-            nonlocal peak_rss_mb, peak_spill_mb, oom_killed
-            while not stop_evt.is_set() and proc.poll() is None:
-                rss = sample_process_tree_rss_mb(proc.pid)
-                if rss > peak_rss_mb:
-                    peak_rss_mb = rss
-                spill = sample_spill_dir_mb(spill_root, engine)
-                if spill > peak_spill_mb:
-                    peak_spill_mb = spill
-                if rss_cap_mb is not None and rss > rss_cap_mb:
-                    oom_killed = True
+        def _terminate_once() -> None:
+            nonlocal terminated, termination_error
+            with terminate_lock:
+                if not terminated:
+                    terminated = True
                     try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    break
-                stop_evt.wait(0.025)
-
-        poller = threading.Thread(target=_poll_rss, daemon=True)
-        poller.start()
+                        _terminate_worker_tree(proc)
+                    except OSError as exc:
+                        termination_error = exc
+                        if proc.poll() is None:
+                            proc.kill()
 
         try:
-            stdout, stderr = proc.communicate(timeout=max(5, int(timeout_seconds)))
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            proc.kill()
-            stdout, stderr = proc.communicate()
+            peak_rss_mb = sample_process_tree_rss_mb(proc.pid)
+            rss_cap_mb = (
+                float(memory_limit_gb) * 1024.0 * 1.15
+                if engine == "pandas" and int(memory_limit_gb) >= 1
+                else None
+            )
+
+            def _poll_disk() -> None:
+                nonlocal peak_spill_mb, stop_reason
+                delay = 0.5
+                while not stop_evt.wait(delay) and proc.poll() is None:
+                    started = time.monotonic()
+                    if stop_flag_path is not None and stop_flag_path.exists():
+                        stop_reason = f"Stop flag detected: {stop_flag_path}"
+                        _terminate_once()
+                        return
+                    peak_spill_mb = max(peak_spill_mb, sample_spill_dir_mb(spill_root, engine))
+                    if max_spill_dir_gb is not None:
+                        size = _directory_bytes(cell_tmp_dir)
+                        if size > max_spill_dir_gb * 1024**3:
+                            stop_reason = f"Cell temp directory exceeded max_spill_dir_gb={max_spill_dir_gb} ({size} bytes)"
+                            _terminate_once()
+                            return
+                    delay = max(0.0, 0.5 - (time.monotonic() - started))
+
+            def _poll_rss() -> None:
+                nonlocal peak_rss_mb, oom_killed
+                while not stop_evt.is_set() and proc.poll() is None:
+                    rss = sample_process_tree_rss_mb(proc.pid)
+                    if rss > peak_rss_mb:
+                        peak_rss_mb = rss
+                    if rss_cap_mb is not None and rss > rss_cap_mb:
+                        oom_killed = True
+                        _terminate_once()
+                        break
+                    stop_evt.wait(0.025)
+
+            for target in (_poll_disk, _poll_rss):
+                poller = threading.Thread(target=target, daemon=True)
+                poller.start()
+                pollers.append(poller)
+
+            try:
+                stdout, stderr = proc.communicate(timeout=max(5, int(timeout_seconds)))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_once()
+                stdout, stderr = proc.communicate(timeout=5)
+            returncode = proc.returncode
+        except BaseException:
+            stop_evt.set()
+            _terminate_once()
+            proc.wait(timeout=5)
+            raise
         finally:
             stop_evt.set()
-            poller.join(timeout=1.0)
+            for poller in pollers:
+                poller.join()
+            if not terminated and _worker_tree_active(proc):
+                _terminate_once()
+            if termination_error:
+                raise termination_error
+            deadline = time.monotonic() + 5
+            while _worker_tree_active(proc):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Worker tree {proc.pid} still active, retaining {cell_tmp_dir}")
+                time.sleep(0.025)
+            safe_to_remove = True
 
-        returncode = proc.returncode
         final_spill = sample_spill_dir_mb(spill_root, engine)
         if final_spill > peak_spill_mb:
             peak_spill_mb = final_spill
@@ -345,8 +582,16 @@ def _run_isolated_worker_cell(
                         parsed = loaded
             except (OSError, json.JSONDecodeError):
                 parsed = None
-    finally:
-        shutil.rmtree(cell_tmp_dir, ignore_errors=True)
+
+    hits: dict[str, str] = {}
+    if stdout_log_path:
+        stdout, fallback = _read_worker_log(stdout_log_path, hits, parse_result=parsed is None)
+        if parsed is None:
+            parsed = fallback
+    elif parsed is None:
+        parsed = _parse_worker_stdout_fallback(stdout)
+    if stderr_log_path:
+        stderr, _ = _read_worker_log(stderr_log_path, hits)
 
     base = {
         "mode": mode,
@@ -358,37 +603,40 @@ def _run_isolated_worker_cell(
         "peak_rss_mb": float(peak_rss_mb),
     }
 
+    if storage is not None:
+        base["spark_shuffle_storage"] = storage
+
+    # The JVM can crash during cleanup even when the Python worker reports success.
+    banner = ""
+    if engine == "spark":
+        # Only PIPE output has intact lines here. File markers were collected before truncation.
+        banner = _extract_fatal_jvm_banner(
+            "" if stdout_log_path else stdout or "",
+            "" if stderr_log_path else stderr or "",
+            markers=hits,
+            success=returncode == 0 and (parsed or {}).get("status") == "ok",
+        )
+    status = "oom_or_failed"
     if oom_killed:
+        status = "oom"
+        stop_reason = f"Exceeded Pandas RSS budget ({peak_rss_mb:.1f} MB > {rss_cap_mb:.1f} MB)"
+    elif timed_out and not stop_reason:
+        status = "timeout"
+        stop_reason = f"Exceeded {timeout_seconds}s"
+
+    if stop_reason or banner or parsed is None or parsed.get("status") == "failed":
+        error = (parsed or {}).get("error")
+        if not error and not stop_reason:
+            error = stderr or stdout or "worker produced no structured result"
+        err_msg = "\n".join(str(part) for part in (stop_reason, banner, error) if part)
+        if len(err_msg) > 2000:
+            err_msg = err_msg[:997] + "\n...\n" + err_msg[-998:]
         return {
             **base,
-            "status": "oom",
-            "spill_mb": "NA",
-            "reason": f"Exceeded Pandas RSS budget ({peak_rss_mb:.1f} MB > {rss_cap_mb:.1f} MB)",
-        }
-
-    if timed_out:
-        return {**base, "status": "timeout", "spill_mb": "NA", "reason": f"Exceeded {timeout_seconds}s"}
-
-    if parsed is None:
-        parsed = _parse_worker_stdout_fallback(stdout)
-
-    if parsed is None:
-        return {
-            **base,
-            "status": "oom_or_failed",
-            "spill_mb": "NA",
-            "returncode": returncode,
-            "reason": (stderr or stdout or "worker produced no structured result")[-300:],
-        }
-
-    if parsed.get("status") == "failed":
-        err_msg = str(parsed.get("error") or (stderr or stdout or "worker execution failed")[-300:])
-        return {
-            **base,
-            "status": "oom_or_failed",
+            "status": status,
             "spill_mb": "NA",
             "returncode": returncode,
-            "reason": err_msg[-300:],
+            "reason": err_msg,
         }
 
     spill_out: float | str = (
