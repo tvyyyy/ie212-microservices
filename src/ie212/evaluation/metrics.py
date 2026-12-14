@@ -559,14 +559,14 @@ def render_rq2_ablation_and_spike_figures(
         x2 = np.arange(len(lgb_metrics))
         w2 = 0.36
         ax2.bar(x2 - w2 / 2, [float(r["pooled_mae"]) for r in lgb_metrics], width=w2, color="#2E7D32", label="All Test Minutes")
-        ax2.bar(x2 + w2 / 2, [float(r["spike_mae"]) for r in lgb_metrics], width=w2, color="#C85A17", label="Top 5% Spike Regime")
+        ax2.bar(x2 + w2 / 2, [float(r["spike_mae"]) for r in lgb_metrics], width=w2, color="#C85A17", label="Val-P95 Spike Regime")
         ax2.set_xticks(x2)
         ax2.set_xticklabels([r["feature_set"] for r in lgb_metrics])
         ax2.set_ylim(0, max(ax2.dataLim.ymax, 1e-6) * 1.22)
         ax2.legend(loc="upper center", ncol=2, fontsize=8)
     else:
         ax2.text(0.5, 0.5, "No spike comparison data", ha="center", va="center")
-    ax2.set_title(f"RQ2 LightGBM Overall vs Top-5% Spike Regime MAE ({scope_note})", fontsize=10)
+    ax2.set_title(f"RQ2 LightGBM Overall vs Val-P95 Spike Regime MAE ({scope_note})", fontsize=10)
     ax2.set_ylabel("MAE (ms)")
     ax2.grid(True, axis="y", linestyle="--", alpha=0.4)
     fig_spike = _save_fig(fig2, fig_root / "rq2_spike_regime_comparison.png")

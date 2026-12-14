@@ -1,10 +1,10 @@
 # Temporal Splits and Evaluation Cohort
 
-> **Status (25 November 2026):** `T24` chronological split boundaries, warm-up graph call filtering, origin-target causality checks, and common-cohort gating are implemented in `src/ie212/gold/splits.py` and verified on synthetic fixtures. **Exact real-data Alibaba v2021 boundary timestamps and cohort sample counts remain PENDING full 12-hour dataset ingestion** (no real-dataset numbers are fabricated here).
+The split and cohort rules in `src/ie212/gold/splits.py` are tested in `tests/test_splits_cohort.py`. Section 4 records the Alibaba v2021 `full_12h_production` results.
 
 ## 1. Chronological Split & Causality Rules
 
-All predictive observations are partitioned **globally and chronologically** by `target_minute` (`t + 1`) using the 70/15/15 Train/Validation/Test ratio configured in `configs/features.yaml` (`temporal_split.ratios`, ~504 / 108 / 108 minutes across a 720-minute window; `warmup_window_minutes: 180`, `warmup_fraction_fallback: 0.35` on shorter sample runs).
+All predictive observations are partitioned **globally and chronologically** by `target_minute` (`t + 1`) using the 70/15/15 Train/Validation/Test ratio configured in `configs/features.yaml` (`temporal_split.ratios`, `warmup_window_minutes: 180`, `warmup_fraction_fallback: 0.35` on shorter sample runs).
 
 ### Exact Boundary Inequalities
 
@@ -43,19 +43,30 @@ Feature sets **A**, **B**, and **C** are evaluated on the exact same `(service_i
 3. Require explicit truthy `has_features_a`, `has_features_b`, and `has_features_c` flags (**missing keys default to `False`**, never `True`).
 4. Record retained and dropped **row counts** and **distinct service counts** at every stage (`valid_target`, `post_warmup`, `A`, `B`, `C`), plus per-split (`train`, `validation`, `test`) final cohort counts.
 
-## 4. Real-Data Boundary & Cohort Loss Status
+## 4. Alibaba v2021 production boundaries and cohort loss
 
-| Metric / Boundary | Synthetic Unit Fixture Status | Real Alibaba v2021 12-Hour Status |
-|---|---|---|
-| `min_target_minute` | Verified in `tests/test_splits_cohort.py` | Pending real Alibaba v2021 ingestion |
-| `graph_warmup_end_minute` | Verified (`warmup_minutes` / `0.35` fallback) | Pending real Alibaba v2021 ingestion |
-| `train_end_minute` | Verified (70% chronological cutoff) | Pending real Alibaba v2021 ingestion |
-| `val_end_minute` | Verified (85% chronological cutoff) | Pending real Alibaba v2021 ingestion |
-| `max_target_minute` | Verified in `tests/test_splits_cohort.py` | Pending real Alibaba v2021 ingestion |
-| Cohort loss log (`valid_target` -> `post_warmup` -> `A` -> `B` -> `C`) | Verified in `tests/test_splits_cohort.py` | Pending real Alibaba v2021 ingestion |
+`artifacts/full12h/gold/split_boundaries.json` records 721 unique target minutes. Train includes 505 minutes (180 warm-up), followed by 108 validation and 108 test minutes.
 
-Sources: `configs/features.yaml`, `src/ie212/gold/splits.py`, `docs/decisions.md`, and external workspace context (`metadata.txt` and `agents_ie212.md`, maintained outside the repository).
+| Boundary | Timestamp (ms) |
+|---|---:|
+| `min_target_minute` | 60000 |
+| `graph_warmup_end_minute` | 10800000 |
+| `train_end_minute` | 30300000 |
+| `val_end_minute` | 36780000 |
+| `max_target_minute` | 43260000 |
 
+`artifacts/full12h/gold/cohort_loss.json` records the following counts. Each drop is relative to the preceding stage.
+
+| Stage | Rows | Distinct services | Rows dropped | Services dropped |
+|---|---:|---:|---:|---:|
+| Total | 939,463 | 1,303 | — | — |
+| `valid_target` | 841,215 | 1,213 | 98,248 | 90 |
+| `post_warmup` | 630,602 | 1,213 | 210,613 | 0 |
+| A | 627,414 | 1,203 | 3,188 | 10 |
+| B | 627,414 | 1,203 | 0 | 0 |
+| C (Common Cohort) | 627,414 | 1,203 | 0 | 0 |
+
+The Common Cohort contains 378,492 train, 125,296 validation and 123,626 test rows.
 
 ### Implementation Notes (1 December 2026)
 - Implemented both static warmup (`train_only_calls` with `timestamp_ms < graph_warmup_end_minute`) and causal expanding pre-`t` snapshots (`compute_expanding_graph_cutoffs` capped at `train_end_minute`, stepped every 60 minutes after initial warmup) in `src/ie212/features/builder.py`.

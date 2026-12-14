@@ -48,6 +48,11 @@ def test_rq3_full_summary_and_filters() -> None:
         if len(g) >= 2
     ]
     assert warn(summary, full_checks, {"scope_note": "full_12h_production"}) is None
+    duplicates = [*full_checks, dict(full_checks[0])]
+    assert "duplicate" in (warn(summary, duplicates) or "")
+    assert app["_rq3_metrics"](summary, duplicates)["Equivalence"] == "12/12"
+    duplicates[0] = dict(full_checks[0], passed=False)
+    assert app["_rq3_metrics"](summary, duplicates)["Equivalence"] == "11/12"
     assert "scope mismatch" in (warn(summary, full_checks, {"scope_note": "sample_10m"}) or "")
     assert "equivalence groups" in (warn(summary, full_checks[:4], {"scope_note": "full_12h_production"}) or "")
     # Single-engine check entries must not inflate multi-engine KPI or trigger false mismatch warnings
