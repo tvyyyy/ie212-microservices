@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -26,20 +27,27 @@ def _render_preliminary_rq1_diagnostics(tables: dict[str, Any]) -> None:
         st.dataframe(tables["t36_degree_sample"], hide_index=True, width="stretch")
 
 
-def _is_multi_engine_check(check: dict[str, Any]) -> bool:
-    engines = check.get("engines_compared")
-    return True if engines is None else len(engines) >= 2
+def _multi_engine_checks(checks: list[dict] | None) -> Iterator[tuple[tuple[str, float] | int, dict]]:
+    for index, check in enumerate(checks or []):
+        engines = check.get("engines_compared")
+        if engines is not None and len(engines) < 2:
+            continue
+        if "workload" in check and "fraction" in check:
+            yield (str(check["workload"]), round(float(check["fraction"]), 4)), check
+        else:
+            yield index, check
 
 
 def _rq3_metrics(summary: pd.DataFrame | None, checks: list[dict] | None) -> dict[str, int | str]:
     statuses = summary["status"].value_counts() if summary is not None and not summary.empty else {}
-    multi_checks = [c for c in (checks or []) if _is_multi_engine_check(c)]
-    passed = sum(check.get("passed") is True for check in multi_checks)
+    results = {}
+    for key, check in _multi_engine_checks(checks):
+        results[key] = results.get(key, True) and check.get("passed") is True
     return {
         "Configurations": len(summary) if summary is not None else 0,
         "OK": int(statuses.get("ok", 0)),
         "OOM": int(statuses.get("oom", 0)),
-        "Equivalence": f"{passed}/{len(multi_checks)}",
+        "Equivalence": f"{sum(results.values())}/{len(results)}",
     }
 
 
@@ -58,6 +66,16 @@ def _rq3_consistency_warning(
     checks: list[dict[str, Any]] | None,
     rq3_summary: dict[str, Any] | None = None,
 ) -> str | None:
+    observed = {}
+    seen = set()
+    for key, check in _multi_engine_checks(checks):
+        if isinstance(key, int):
+            continue
+        if key in seen:
+            return f"RQ3 artifacts JSON contains duplicate equivalence checks for (workload, fraction) {key}."
+        seen.add(key)
+        if check.get("engines_compared"):
+            observed[key] = frozenset(str(e) for e in check["engines_compared"])
     if summary is None or summary.empty:
         return None
     if isinstance(rq3_summary, dict) and rq3_summary.get("scope_note") and "scope_note" in summary.columns:
@@ -70,11 +88,6 @@ def _rq3_consistency_warning(
             (str(w), round(float(f), 4)): frozenset(str(e) for e in grp["engine"])
             for (w, f), grp in ok_size.groupby(["workload", "fraction"])
             if len(grp) >= 2
-        }
-        observed = {
-            (str(c["workload"]), round(float(c["fraction"]), 4)): frozenset(str(e) for e in c["engines_compared"])
-            for c in checks
-            if "workload" in c and "fraction" in c and _is_multi_engine_check(c) and c.get("engines_compared")
         }
         if observed and expected != observed:
             return (
