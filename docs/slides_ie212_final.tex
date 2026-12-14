@@ -83,10 +83,10 @@
       \hspace*{6.5mm}{\tiny\color{TextMuted}UIT $\cdot$ IE212 Công nghệ Dữ liệu lớn $|$ Trần Ngọc Gia Huy (24520703) \& Nguyễn Thúy Vy (24522071)}%
     \end{beamercolorbox}%
     \begin{beamercolorbox}[wd=.28\paperwidth,ht=3.8mm,dp=1.3mm,center]{footline}%
-      \tiny\color{TextMuted}Alibaba \texttt{v2021} (\texttt{full\_12h\_production})%
+      \tiny\color{TextMuted}Alibaba v2021 (Cửa sổ 12 giờ)%
     \end{beamercolorbox}%
     \begin{beamercolorbox}[wd=.18\paperwidth,ht=3.8mm,dp=1.3mm,right]{footline}%
-      {\tiny\bfseries\color{NavyMain}Slide \insertframenumber{} / \inserttotalframenumber{} $\cdot$ 17/12/2026}\hspace*{6.5mm}%
+      {\tiny\bfseries\color{NavyMain}Slide \insertframenumber{} / \inserttotalframenumber{}}\hspace*{6.5mm}%
     \end{beamercolorbox}%
   }%
 }
@@ -97,8 +97,8 @@
 
 \title{Phân tích đồ thị lời gọi, nhận diện dịch vụ trọng yếu và dự báo độ trễ microservices trên dữ liệu Alibaba bằng kiến trúc Data Lakehouse}
 \author{Trần Ngọc Gia Huy (\texttt{24520703}) \and Nguyễn Thúy Vy (\texttt{24522071})}
-\institute{ĐHQG TP.HCM -- Trường Đại học Công nghệ Thông tin (UIT) $\cdot$ Khoa Hệ thống Thông tin $\cdot$ IE212}
-\date{17/12/2026}
+\institute{ĐHQG TP.HCM -- Trường Đại học Công nghệ Thông tin (UIT) $\cdot$ Môn học: IE212}
+\date{}
 
 \begin{document}
 \emergencystretch=1.8em
@@ -115,13 +115,13 @@
       \parbox[t][51.5mm][c]{\dimexpr\paperwidth-2\fboxsep\relax}{%
         \hspace*{6.5mm}\parbox{146mm}{%
           {\scriptsize\bfseries\color{PaleBlue}ĐẠI HỌC QUỐC GIA TP. HỒ CHÍ MINH -- TRƯỜNG ĐẠI HỌC CÔNG NGHỆ THÔNG TIN (UIT)\\
-          KHOA HỆ THỐNG THÔNG TIN $\cdot$ BÁO CÁO ĐỒ ÁN MÔN HỌC IE212 -- CÔNG NGHỆ DỮ LIỆU LỚN}\\[2.8mm]
+          BÁO CÁO ĐỒ ÁN MÔN HỌC IE212 -- CÔNG NGHỆ DỮ LIỆU LỚN}\\[2.8mm]
           {\Large\bfseries\color{white}Phân tích đồ thị lời gọi, nhận diện dịch vụ trọng yếu\\[0.7mm]
           và dự báo độ trễ microservices trên dữ liệu Alibaba\\[0.7mm]
           bằng kiến trúc Data Lakehouse}\\[2.5mm]
           {\color{Terracotta}\rule{24mm}{0.9mm}}\\[2.0mm]
-          {\footnotesize\color{white}\textbf{Nhóm thực hiện:} Trần Ngọc Gia Huy (\texttt{24520703}) \& Nguyễn Thúy Vy (\texttt{24522071}) \hfill \textbf{\color{PaleBlue}Ngày bảo vệ: 17/12/2026}\\[0.8mm]
-          \textbf{Kiến trúc:} Python Data Lakehouse (\texttt{MinIO + Iceberg + Parquet + PySpark / DuckDB / Pandas}) \hfill \texttt{\color{PaleBlue}full\_12h\_production}}
+          {\footnotesize\color{white}\textbf{Nhóm thực hiện:} Trần Ngọc Gia Huy (\texttt{24520703}) \& Nguyễn Thúy Vy (\texttt{24522071})\\[0.8mm]
+          \textbf{Kiến trúc:} Python Data Lakehouse (\texttt{MinIO + Iceberg + Parquet + PySpark / DuckDB / Pandas}) \hfill {\color{PaleBlue}Cửa sổ 12 giờ}}
         }%
       }%
     }%
@@ -223,7 +223,7 @@
       \colorbox{white}{\parbox{\dimexpr\textwidth-2\fboxsep\relax}{%
         \centering
         \includegraphics[width=\textwidth,height=47mm,keepaspectratio]{../reports/figures/pipeline.png}\\[0.4mm]
-        {\tiny\itshape\color{TextMuted}Hình 1: Khung kiến trúc 3 tầng (417M/\textasciitilde{}80M là ước lượng đầu; thực đo 12h: 380.77M MSRTQps, 99.72M thô / 70.37M chính tắc; T10 Iceberg mẫu 10p, 12h Gold/RQ3 đọc trực tiếp Bronze OSS + Silver calls).}
+        {\tiny\itshape\color{TextMuted}Hình 1: Kiến trúc Data Lakehouse 3 tầng trên một máy chủ (thực đo 12h: 380.77M MSRTQps, 99.72M thô / 70.37M chính tắc; T10 Iceberg mẫu 10p, 12h Gold/RQ3 đọc trực tiếp Bronze OSS + Silver calls).}
       }}
     \end{column}
     \begin{column}{0.41\textwidth}
