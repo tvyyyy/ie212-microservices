@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import random
+import runpy
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
@@ -27,6 +30,55 @@ from ie212.models.forecasters import (
 
 MINUTE_MS = 60_000
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_rq2_ablation_separates_ridge_scale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ie212.evaluation import metrics
+
+    save = Mock(wraps=metrics._save_fig)
+    monkeypatch.setattr(metrics, "_save_fig", save)
+    rows = [
+        dict(model_name="lightgbm", feature_set="A", pooled_mae=4.32, spike_mae=12),
+        dict(model_name="lightgbm", feature_set="C", pooled_mae=4.5, spike_mae=11),
+        dict(model_name="ridge", feature_set="A", pooled_mae=65000),
+        dict(model_name="persistence", pooled_mae=4.95),
+        dict(model_name="moving_average_5m", pooled_mae=4.35),
+    ]
+    metrics.render_rq2_ablation_and_spike_figures(rows, tmp_path, "sample")
+    left, right = save.call_args_list[0].args[0].axes
+    assert 0 < left.get_ylim()[0] < 4.32 < left.get_ylim()[1] < 6
+    assert right.get_ylim()[1] > 65000 and "expm1" in right.get_xlabel()
+    assert len(left.texts) == 2 and len(right.texts) == 1
+    assert {line.get_label() for line in left.lines if line.get_linestyle() == "--"} == {
+        "persistence", "moving_average_5m"
+    }
+    spike = save.call_args.args[0].axes[0]
+    spike.figure.canvas.draw()
+    assert spike.get_ylim()[1] == pytest.approx(12 * 1.22)
+    assert spike.get_legend().get_window_extent().y0 > spike.transData.transform((0, 12))[1]
+
+
+def test_regenerate_rq2_rq3_assets(tmp_path: Path) -> None:
+    csv_path = tmp_path / "metrics.csv"
+    csv_path.write_text("model_name,feature_set,pooled_mae,spike_mae\nlightgbm,A,4.32,12\n", encoding="utf-8")
+    row = dict(engine="db", workload="edges", cores=1, status="ok", peak_rss_mb=10, t_exec_median_sec=2)
+    summary = {
+        "size_scaling_results": [dict(row, fraction=0.5)],
+        "core_scaling_results": [dict(row, speedup_vs_min_cores=1)],
+    }
+    json_path = tmp_path / "summary.json"
+    json_path.write_text(json.dumps(summary), encoding="utf-8")
+    figures, tables = tmp_path / "figures", tmp_path / "tables"
+    main = runpy.run_path(str(REPO_ROOT / "scripts/regenerate_rq2_rq3_assets.py"))["main"]
+    main([
+        "--rq2-metrics-csv", str(csv_path), "--rq3-summary-json", str(json_path),
+        "--figures-dir", str(figures), "--tables-dir", str(tables), "--scope-note", "sample",
+    ])
+    assert {p.name for p in figures.glob("*.png") if p.stat().st_size} == {
+        "rq2_ablation_mae_bar.png", "rq2_spike_regime_comparison.png",
+        "rq3_latency_by_fraction.png", "rq3_peak_rss_by_fraction.png", "rq3_core_scaling_speedup.png",
+    }
+    assert "sample" in (tables / "rq3_core_scaling_summary.tex").read_text(encoding="utf-8")
 
 
 def _build_rq2_dataset(root: Path, *, n_minutes: int = 32, calls_per_min: int = 25) -> tuple[Path, Path]:

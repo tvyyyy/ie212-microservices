@@ -31,6 +31,7 @@ from ie212.benchmarks.runner import (
     _render_rq3_figures,
     _run_isolated_worker_cell,
     detect_storage_backend,
+    export_rq3_core_scaling_tex,
 )
 from ie212.benchmarks.worker import RESULT_PREFIX as WORKER_RESULT_PREFIX, run_worker
 from ie212.benchmarks.workloads import (
@@ -1114,7 +1115,23 @@ def test_materialize_nested_subsets_preserves_metric_blocks_and_chronology(tmp_p
         con.close()
 
 
-def test_rq3_per_workload_figure_rendering_handles_oom_without_bias(tmp_path: Path) -> None:
+def test_rq3_core_scaling_tex(tmp_path: Path) -> None:
+    row = dict(engine="db&1", workload="a_b#2%", cores=2, status="ok", t_init_sec=0.25,
+               t_exec_median_sec=3, peak_rss_mb=128, spill_mb=0, speedup_vs_min_cores=1.75)
+    failed = dict(engine="pandas", workload="a", cores=1, status="oom_or_failed", peak_rss_mb=900)
+    path = export_rq3_core_scaling_tex([row, failed], tmp_path, "sample")
+    assert path == tmp_path / "rq3_core_scaling_summary.tex"
+    tex = path.read_text(encoding="utf-8")
+    assert "Spill & Speedup & Status" in tex and "Fraction" not in tex
+    assert r"db\&1 & a\_b\#2\% & 2 & 0.250 & 3.000 & 128.0 & 0.0 & 1.750 & ok \\" in tex
+    assert r"pandas & a & 1 & -- & -- & 900.0 & NA & -- & oom\_or\_failed \\" in tex
+
+
+def test_rq3_per_workload_figure_rendering_handles_oom_without_bias(tmp_path: Path, monkeypatch) -> None:
+    import ie212.benchmarks.runner as runner
+
+    save = Mock(wraps=runner._save_fig)
+    monkeypatch.setattr(runner, "_save_fig", save)
     size_results = [
         {
             "workload": "aggregate_metrics",
@@ -1184,6 +1201,7 @@ def test_rq3_per_workload_figure_rendering_handles_oom_without_bias(tmp_path: Pa
         {"workload": "aggregate_edges", "engine": "duckdb", "cores": 1, "status": "ok", "speedup_vs_min_cores": 1.0},
         {"workload": "aggregate_edges", "engine": "duckdb", "cores": 2, "status": "ok", "speedup_vs_min_cores": 1.8},
     ]
+    size_results.extend(dict(size_results[3], fraction=f) for f in (0.6, 0.75, 0.9))
     p_lat, p_rss, p_cs = _render_rq3_figures(
         size_results=size_results,
         core_results=core_results,
@@ -1194,6 +1212,15 @@ def test_rq3_per_workload_figure_rendering_handles_oom_without_bias(tmp_path: Pa
     )
     for p in (p_lat, p_rss, p_cs):
         assert Path(p).is_file() and Path(p).stat().st_size > 0
+    fig = save.call_args_list[0].args[0]
+    fig.canvas.draw()
+    ax = fig.axes[0]
+    note = ax.texts[0]
+    assert "Incomplete" in note.get_text() and "0.75" in note.get_text()
+    box = note.get_bbox_patch().get_window_extent()
+    assert all(ax.bbox.contains(*point) for point in box.get_points())
+    assert box.y0 > ax.transData.transform((0, ax.dataLim.ymax))[1]
+    assert ax.get_legend().get_window_extent().y1 < ax.bbox.y0
 
 
 def test_benchmark_suite_cleans_stale_and_failing_subsets_tmp(
@@ -1638,6 +1665,7 @@ def test_core_scaling_speedup_none_when_min_cores_fails_and_exact_when_ok(
         scope_note="unit_test_core_scaling_speedup",
     )
 
+    assert Path(summary["artifacts"]["core_scaling_tex"]).is_file()
     duck_cs = {int(r["cores"]): r for r in summary["core_scaling_results"] if r["engine"] == "duckdb"}
     assert duck_cs[1]["status"] == "timeout"
     assert duck_cs[1]["speedup_vs_min_cores"] is None

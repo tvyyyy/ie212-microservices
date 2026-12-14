@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 from typing import Any, Mapping, Sequence
@@ -679,7 +680,50 @@ def _save_fig(fig: Figure, path: Path) -> str:
 
 
 def _tex_escape(text: Any) -> str:
-    return str(text).replace("_", r"\_").replace("%", r"\%")
+    return str(text).translate(str.maketrans({
+        **{c: "\\" + c for c in "_%&#{}$"},
+        "\\": r"\textbackslash{}", "^": r"\textasciicircum{}", "~": r"\textasciitilde{}",
+    }))
+
+
+def export_rq3_core_scaling_tex(
+    core_results: Sequence[Mapping[str, Any]], tab_root: Path, scope_note: str
+) -> Path:
+    return _export_rq3_tex(core_results, tab_root, scope_note, core=True)
+
+
+def _export_rq3_tex(
+    rows: Sequence[Mapping[str, Any]], tab_root: Path, scope_note: str, *, core: bool
+) -> Path:
+    tab_root.mkdir(parents=True, exist_ok=True)
+    path = tab_root / ("rq3_core_scaling_summary.tex" if core else "rq3_benchmark_summary.tex")
+    title = "core scaling" if core else "engine comparison"
+    header = ["Engine", "Workload", "Cores", r"$t_{\text{init}}$ (s)", r"$t_{\text{exec}}$ (s)", "Peak RSS (MB)", "Spill"]
+    if core:
+        header.append("Speedup")
+    else:
+        header.insert(2, "Fraction")
+    lines = [
+        f"% RQ3 {title} summary ({' '.join(scope_note.splitlines())})",
+        r"\begin{tabular}{llrrrrrrl}" if core else r"\begin{tabular}{llrrrrrll}",
+        r"\hline", " & ".join(header) + r" & Status \\", r"\hline",
+    ]
+    for r in rows:
+        cells = [_tex_escape(r["engine"]), _tex_escape(r["workload"])]
+        if not core:
+            cells.append(f"{float(r['fraction']):.2f}")
+        cells.append(str(int(r["cores"])))
+        for key in ("t_init_sec", "t_exec_median_sec"):
+            cells.append(f"{float(r[key]):.3f}" if r.get(key) is not None else "--")
+        cells.append(f"{float(r['peak_rss_mb']):.1f}" if r.get("peak_rss_mb") is not None else "--")
+        cells.append(_format_spill_tex(r.get("spill_mb")))
+        if core:
+            speedup = r.get("speedup_vs_min_cores")
+            cells.append(f"{float(speedup):.3f}" if speedup is not None else "--")
+        lines.append(" & ".join([*cells, _tex_escape(r["status"])]) + r" \\")
+    lines.extend([r"\hline", r"\end{tabular}", ""])
+    path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    return path
 
 
 def _render_rq3_figures(
@@ -699,7 +743,7 @@ def _render_rq3_figures(
     n_wl = max(1, len(wl_order))
 
     # 1. Latency by fraction (one subplot per workload to prevent cross-workload survivorship bias)
-    fig_lat = Figure(figsize=(max(6.5, 4.4 * n_wl), 4.2))
+    fig_lat = Figure(figsize=(max(6.5, 4.4 * n_wl), 4.6), layout="constrained")
     for idx, wl in enumerate(wl_order):
         ax = fig_lat.add_subplot(1, n_wl, idx + 1)
         wl_ok = [r for r in size_results if r["workload"] == wl and r["status"] == "ok"]
@@ -718,19 +762,20 @@ def _render_rq3_figures(
                     color=colors.get(eng, "#333333"),
                     label=eng,
                 )
-            ax.legend(loc="best", fontsize=8)
+            ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=3, fontsize=8)
         else:
             ax.text(0.5, 0.5, "No completed runs", ha="center", va="center", transform=ax.transAxes, fontsize=9)
         if wl_fail:
-            fail_summary = "; ".join(f"{r['engine']}@{float(r['fraction']):.2g}:{r['status']}" for r in wl_fail[:4])
+            failures: dict[tuple[str, str], list[str]] = {}
+            for r in wl_fail:
+                failures.setdefault((r["engine"], r["status"]), []).append(f"{float(r['fraction']):g}")
+            entries = [f"{eng} ({status}): {', '.join(fracs)}" for (eng, status), fracs in failures.items()]
+            note = "Incomplete:\n" + textwrap.fill("; ".join(entries), width=34, max_lines=4)
+            low, high = ax.get_ylim()
+            ax.set_ylim(low, high + (high - low) * (0.12 + 0.10 * note.count("\n")))
             ax.text(
-                0.03,
-                0.96,
-                f"Incomplete: {fail_summary}",
-                transform=ax.transAxes,
-                va="top",
-                fontsize=7.5,
-                color="#B71C1C",
+                0.04, 0.96, note, transform=ax.transAxes, va="top", fontsize=7.5,
+                color="#B71C1C", bbox=dict(boxstyle="round,pad=0.3", fc="#FFF5F5", ec="#EF9A9A"),
             )
         ax.set_title(wl, fontsize=9)
         ax.set_xlabel("Dataset Fraction")
@@ -1161,25 +1206,8 @@ def run_benchmark_suite(
                     ]
                 )
 
-        sum_tex = tab_root / "rq3_benchmark_summary.tex"
-        tex_lines = [
-            f"% RQ3 engine comparison summary ({scope_note})",
-            r"\begin{tabular}{llrrrrrll}",
-            r"\hline",
-            r"Engine & Workload & Fraction & Cores & $t_{\text{init}}$ (s) & $t_{\text{exec}}$ (s) & Peak RSS (MB) & Spill & Status \\",
-            r"\hline",
-        ]
-        for r in size_results:
-            ti = f"{float(r['t_init_sec']):.3f}" if "t_init_sec" in r else "--"
-            te = f"{float(r['t_exec_median_sec']):.3f}" if "t_exec_median_sec" in r else "--"
-            spill = _format_spill_tex(r.get("spill_mb", "NA"))
-            tex_lines.append(
-                f"{_tex_escape(r['engine'])} & {_tex_escape(r['workload'])} & "
-                f"{float(r['fraction']):.2f} & {int(r['cores'])} & {ti} & {te} & "
-                f"{float(r['peak_rss_mb']):.1f} & {spill} & {_tex_escape(r['status'])} \\\\"
-            )
-        tex_lines.extend([r"\hline", r"\end{tabular}", ""])
-        sum_tex.write_text("\n".join(tex_lines), encoding="utf-8", newline="\n")
+        sum_tex = _export_rq3_tex(size_results, tab_root, scope_note, core=False)
+        core_tex = export_rq3_core_scaling_tex(core_results, tab_root, scope_note)
 
         equiv_path = out_root / "rq3_equivalence_check.json"
         equiv_path.write_text(json.dumps(equivalence_checks, indent=2), encoding="utf-8")
@@ -1206,6 +1234,7 @@ def run_benchmark_suite(
                 "raw_csv": str(raw_csv),
                 "summary_csv": str(sum_csv),
                 "summary_tex": str(sum_tex),
+                "core_scaling_tex": str(core_tex),
                 "equivalence_json": str(equiv_path),
                 "fig_latency": p_lat,
                 "fig_peak_rss": p_rss,
