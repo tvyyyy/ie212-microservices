@@ -19,6 +19,8 @@
 \usepackage{booktabs,tabularx,multirow,array}
 \usepackage{graphicx}
 \usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{shapes.geometric,arrows.meta,positioning,fit,backgrounds,calc}
 \usepackage[hidelinks,plainpages=false,pdfpagelabels]{hyperref}
 
 \definecolor{ieeenavy}{HTML}{1B365D}
@@ -160,10 +162,80 @@ Thay vì giả định cụm máy chủ phân tán nhiều nút, hệ thống đ
 \end{itemize}
 
 \begin{figure}[htbp]
-    \centering
-    \includegraphics[width=0.98\linewidth]{../reports/figures/pipeline.png}
-    \caption{Kiến trúc \textit{Single-Host Hybrid Data Lakehouse} ba tầng và luồng thực nghiệm RQ1--RQ3 trên dữ liệu thực đo 12 giờ (biểu thị rõ nhánh 8 bảng Silver Iceberg REST nghiệm thu ở mẫu 10 phút T10 và nhánh đường nét đứt đọc trực tiếp Bronze OSS Parquet cho Gold SQL và RQ3 ở lượt chạy toàn phần).}
-    \label{fig:pipeline}
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+    font=\sffamily\footnotesize,
+    node distance=6mm and 7mm,
+    lane/.style={rectangle, draw=black!30, dashed, fill=black!2, rounded corners=2.5mm, inner sep=4.5mm},
+    comp/.style={rectangle, draw=ieeenavy, thick, fill=white, rounded corners=1.5mm, align=center, inner sep=3.5pt, minimum height=14.5mm},
+    store/.style={cylinder, shape border rotate=90, aspect=0.22, draw=ieeenavy, thick, fill=ieeebg, align=center, inner sep=3.5pt, minimum height=15.5mm},
+    gate/.style={rectangle, draw={rgb,255:red,184;green,74;blue,20}, thick, fill={rgb,255:red,253;green,243;blue,236}, rounded corners=1.5mm, align=center, inner sep=3.5pt, minimum height=14.5mm},
+    flow/.style={-{Stealth[length=2.3mm,width=1.7mm]}, thick, draw=black!75},
+    dflow/.style={-{Stealth[length=2.3mm,width=1.7mm]}, thick, dashed, draw=black!65},
+    lbl/.style={font=\sffamily\scriptsize\itshape, text=black!70}
+]
+    % --- TẦNG 1: NGUỒN DỮ LIỆU & BRONZE ---
+    \node[comp, text width=42mm] (oss) {\textbf{Alibaba OSS Telemetry (12h)}\\[1.5pt]\scriptsize Node (30s) $\cdot$ MSResource (30s)\\\scriptsize MSRTQps (60s; 380,77M dòng)};
+    \node[comp, text width=42mm, right=7mm of oss] (casper) {\textbf{CASPER Shuffled v2021}\\[1.5pt]\scriptsize 200 phân vùng băm \texttt{traceid}\\\scriptsize 99,72M bản ghi thô $\cdot$ 2,08M trace};
+    \node[store, text width=48mm, right=14mm of casper] (bronze) {\textbf{Tầng Bronze (ZSTD Parquet)}\\[1.5pt]\scriptsize \texttt{artifacts/full12h/bronze}\\\scriptsize 238 mục SHA-256 $\cdot$ \texttt{row\_offset}};
+
+    % --- TẦNG 2: SILVER, GOLD & CỔNG T45a/T45b ---
+    \node[store, text width=34mm, below=17mm of oss, xshift=-3mm] (silver_ice) {\textbf{Silver Telemetry (T10)}\\[1.5pt]\scriptsize 8 bảng Iceberg REST (MinIO)\\\scriptsize Mẫu 10p: gom 30s$\to$60s};
+    \node[store, text width=36mm, right=6mm of silver_ice] (silver_call) {\textbf{Silver Calls (12h)}\\[1.5pt]\scriptsize DuckDB + Python/PyArrow\\\scriptsize 70,37M \texttt{calls\_canonical}};
+    \node[comp, fill=ieeebg, text width=39mm, right=6mm of silver_call] (gold) {\textbf{Tầng Gold (DuckDB SQL)}\\[1.5pt]\scriptsize Đọc trực tiếp Bronze OSS\\\scriptsize + Silver calls $\cdot$ \texttt{coloc\_other\_*}};
+    \node[gate, text width=31mm, right=6mm of gold] (t45) {\textbf{\color[RGB]{184,74,20}Cổng T45a / T45b}\\[1.5pt]\scriptsize Cấm Issue \#119 \& LEAD\\\scriptsize Cohort 627.414 (PASS)};
+
+    % --- TẦNG 3: BA NHÁNH THỰC NGHIỆM RQ1-RQ3 ---
+    \node[comp, text width=47mm, below=17mm of silver_ice, anchor=north west, xshift=0mm] (rq1) {\textbf{RQ1: Đồ thị lời gọi \& Trọng yếu}\\[1.5pt]\scriptsize NetworKit (\mbox{PageRank}, K-core, Betw.)\\\scriptsize Burr XII MLE $\cdot$ Độ nhạy \& T36};
+    \node[comp, text width=47mm, right=6.5mm of rq1] (rq2) {\textbf{RQ2: Dự báo độ trễ nhân quả}\\[1.5pt]\scriptsize Thang 5 bậc $A \dots C$ $\cdot$ Tiền-$t$ 60p\\\scriptsize LightGBM vs Ridge $\cdot$ Wilcoxon $\cdot$ T39};
+    \node[comp, text width=47mm, right=6.5mm of rq2] (rq3) {\textbf{RQ3: Kiểm chuẩn 3 công cụ}\\[1.5pt]\scriptsize PySpark $\cdot$ DuckDB $\cdot$ Pandas\\\scriptsize 52 cấu hình (10--100\%, 1--8 lõi)};
+
+    % --- THANH NGHIỆM THU CUỐI ---
+    \node[comp, fill=ieeebg, text width=154mm, minimum height=9.5mm, below=7mm of rq2] (out) {\textbf{Sản phẩm nghiệm thu \& Tái lập (T45c PASS $\cdot$ 375 kiểm thử đạt $\cdot$ \texttt{seed = 1217})}\\[1pt]\scriptsize Báo cáo IEEE 1 cột (\texttt{docs/main.pdf}) \quad$|$\quad 19 bảng CSV/TeX \& 14 biểu đồ 300 DPI \quad$|$\quad Dashboard Streamlit 4 tab offline (8 GB RAM)};
+
+    % --- NỀN SWIMLANE (đặt tiêu đề tầng tại góc trống, không giao cắt mũi tên) ---
+    \begin{scope}[on background layer]
+        \node[lane, fit=(oss)(casper)(bronze), inner ysep=6.5mm] (l1) {};
+        \node[lane, fit=(silver_ice)(silver_call)(gold)(t45), inner ysep=6.5mm] (l2) {};
+        \node[lane, fit=(rq1)(rq2)(rq3)(out), inner ysep=6.5mm] (l3) {};
+        \node[font=\sffamily\bfseries\scriptsize, text=black!65, anchor=north west] at ($(l1.north west)+(2mm,-1.2mm)$) {TẦNG 1: NGUỒN DỮ LIỆU \& TIẾP NHẬN BRONZE};
+        \node[font=\sffamily\bfseries\scriptsize, text=black!65, anchor=north east] at ($(l2.north east)+(-2mm,-1.2mm)$) {TẦNG 2: SILVER, GOLD \& CỔNG T45a/T45b};
+        \node[font=\sffamily\bfseries\scriptsize, text=black!65, anchor=south west] at ($(l3.south west)+(2mm,0.8mm)$) {TẦNG 3: THỰC NGHIỆM RQ1--RQ3 \& NGHIỆM THU};
+    \end{scope}
+
+    % --- MŨI TÊN VUÔNG GÓC SẠCH ---
+    \draw[flow] (casper.east) -- node[lbl, above]{200 tệp} (bronze.west);
+    \draw[flow] (oss.north) -- ++(0,3.2mm) -| node[lbl, pos=0.25, above]{38 gói OSS} (bronze.north);
+
+    % Bus giữa Tầng 1 -> Tầng 2 (nằm trong khoảng hở giữa l1 và l2)
+    \coordinate (bus1) at ($(l1.south)!0.5!(l2.north)$);
+    \draw[thick, draw=black!75] (bronze.south) -- (bronze.south |- bus1);
+    \draw[dflow] (bronze.south |- bus1) -| (silver_ice.north);
+    \draw[flow] (bronze.south |- bus1) -| (silver_call.north);
+    \draw[dflow] (bronze.south |- bus1) -| (gold.north);
+    \node[lbl, fill=white, inner sep=1pt, anchor=south] at ($(silver_ice.north |- bus1)+(0,0.4mm)$) {Mẫu 10p};
+    \node[lbl, fill=white, inner sep=1pt, anchor=south] at ($(silver_call.north |- bus1)+(0,0.4mm)$) {200 phân vùng};
+    \node[lbl, fill=white, inner sep=1pt, anchor=south] at ($(gold.north |- bus1)+(0,0.4mm)$) {12h OSS trực tiếp};
+
+    \draw[flow] (silver_call.east) -- (gold.west);
+    \draw[flow] (gold.east) -- (t45.west);
+
+    % Bus giữa Tầng 2 -> Tầng 3 (nằm gọn trong khoảng hở giữa l2 và l3)
+    \coordinate (bus2) at ($(l2.south)!0.5!(l3.north)$);
+    \draw[thick, draw=black!75] (gold.south) -- (gold.south |- bus2);
+    \draw[flow] (gold.south |- bus2) -| (rq1.north);
+    \draw[flow] (gold.south |- bus2) -| (rq2.north);
+    \draw[flow] (gold.south |- bus2) -| (rq3.north);
+
+    % Tầng 3 -> Nghiệm thu
+    \draw[flow] (rq1.south) -- (rq1.south |- out.north);
+    \draw[flow] (rq2.south) -- (rq2.south |- out.north);
+    \draw[flow] (rq3.south) -- (rq3.south |- out.north);
+\end{tikzpicture}%
+}
+\caption{Kiến trúc \textit{Single-Host Hybrid Data Lakehouse} ba tầng và luồng thực nghiệm RQ1--RQ3 trên dữ liệu thực đo 12 giờ. Đường nét đứt phân tách rạch ròi nhánh nghiệm thu 8 bảng Silver Iceberg REST trên mẫu 10 phút (T10) với nhánh Gold SQL và RQ3 đọc trực tiếp \texttt{Bronze OSS Parquet} cùng \texttt{Silver calls\_canonical} ở lượt chạy toàn phần.}
+\label{fig:pipeline}
 \end{figure}
 
 \subsection{Kiểm toán dữ liệu mẫu (T06, T10) và chất lượng dữ liệu toàn phần 12 giờ (T16)}
@@ -303,16 +375,16 @@ Bảng~\ref{tab:luo_2021_comparison} và Hình~\ref{fig:rq1_fig3ab} (phải) ch�
 
 \begin{figure}[htbp]
     \centering
-    \includegraphics[width=0.48\linewidth]{../reports/figures/luo_fig3a_callgraph_size_burr_fit.png}\hfill
-    \includegraphics[width=0.48\linewidth]{../reports/figures/luo_fig3b_callgraph_depth_cdf.png}
+    \includegraphics[height=5.0cm,keepaspectratio]{../reports/figures/luo_fig3a_callgraph_size_burr_fit.png}\hfill
+    \includegraphics[height=5.0cm,keepaspectratio]{../reports/figures/luo_fig3b_callgraph_depth_cdf.png}
     \caption{Hàm phân phối tích lũy kích thước đồ thị lời gọi khớp PMF rời rạc Burr XII (trái) và phân bố độ sâu chuỗi lời gọi (phải), đối chiếu Hình~3a--3b của Luo và cộng sự~\cite{luo2021}.}
     \label{fig:rq1_fig3ab}
 \end{figure}
 
 \begin{figure}[htbp]
     \centering
-    \includegraphics[width=0.48\linewidth]{../reports/figures/luo_fig4_degree_4curves.png}\hfill
-    \includegraphics[width=0.48\linewidth]{../reports/figures/luo_fig8b_comm_breakdown.png}
+    \includegraphics[height=5.0cm,keepaspectratio]{../reports/figures/luo_fig4_degree_4curves.png}\hfill
+    \includegraphics[height=5.0cm,keepaspectratio]{../reports/figures/luo_fig8b_comm_breakdown.png}
     \caption{Bốn đường phân bố bậc vào/ra ở cấp đồ thị gộp và cấp từng trace (trái) cùng phân rã 6 phương thức giao tiếp ở độ sâu $\ge 2$ (phải), đối chiếu Hình~4 và Hình~8b của~\cite{luo2021}.}
     \label{fig:rq1_fig4_8b}
 \end{figure}
@@ -380,7 +452,7 @@ Nhóm 50\% cuối (ngoại vi) & 523 & 0,000063 & 3.183,47 & 150,72 & 47,049 & 1
 \subsection{RQ2: Hiệu năng dự báo, kiểm định ablation và mở rộng P95 (T39)}
 \textbf{Phễu lọc Common Cohort và cổng chống rò rỉ.} Theo \path{artifacts/full12h/gold/split_boundaries.json} và \path{cohort_loss.json}, từ $939.463$ dòng dịch vụ--phút ban đầu của $1.303$ dịch vụ, bước lọc nhãn $t+1$ hợp lệ giữ lại $841.215$ dòng ($1.213$ dịch vụ), bước cắt $180$ phút khởi động giữ lại $630.602$ dòng và bước đảm bảo đủ lịch sử bậc $A$ thu được \textbf{Common Cohort gồm $627.414$ dòng trên $1.203$ dịch vụ} ($0$ dòng rơi thêm ở bậc $B$ và $C$), chia thành $378.492$ dòng \texttt{train} ($1.201$ dịch vụ), $125.296$ dòng \texttt{validation} và $123.626$ dòng \texttt{test} ($1.187$ dịch vụ xuất hiện ở Test, trong đó $1.171$ dịch vụ đạt ngưỡng $\ge 20$ mẫu cho \texttt{Macro MAE}). Cả sáu kiểm tra tại \texttt{T45a} (\path{reports/data_quality/stage_gate_t45a.md}) và kiểm tra khóa chỉ mục trên $1.730.764 = 14 \times 123.626$ dự báo tại \texttt{T45b} (\path{reports/data_quality/stage_gate_t45b.md}) đều đạt \texttt{PASS} ($0$ vi phạm).
 
-\textbf{So sánh mô hình và phân rã ablation 5 bậc.} Bảng~\ref{tab:rq2_metrics}, Bảng~\ref{tab:rq2_ablation} và Hình~\ref{fig:rq2_ablation_spike} tổng hợp kết quả đánh giá trên cùng $123.626$ dòng Test. Ngưỡng đột biến \texttt{Val-P95} được cố định theo từng dịch vụ tại phân vị $95\%$ của tập Validation (\texttt{spike\_threshold\_source = validation}), tách ra $11.133 / 123.626$ mẫu Test đạt hoặc vượt ngưỡng ($\approx 9{,}01\%$, khác $5\%$ do dịch chuyển phân phối giữa hai cửa sổ thời gian). Ba kết luận định lượng nổi bật:
+\textbf{So sánh mô hình và phân rã ablation 5 bậc.} Bảng~\ref{tab:rq2_metrics}, Bảng~\ref{tab:rq2_ablation}, Hình~\ref{fig:rq2_ablation} và Hình~\ref{fig:rq2_spike} tổng hợp kết quả đánh giá của mã huấn luyện \texttt{train\_a6972331392645269fd8d4ad8a73a761} trên cùng $123.626$ dòng Test. Ngưỡng đột biến \texttt{Val-P95} được cố định theo từng dịch vụ tại phân vị $95\%$ của tập Validation (\texttt{spike\_threshold\_source = validation}), tách ra $11.133 / 123.626$ mẫu Test đạt hoặc vượt ngưỡng ($\approx 9{,}01\%$, khác $5\%$ do dịch chuyển phân phối giữa hai cửa sổ thời gian). Ba kết luận định lượng nổi bật:
 \begin{enumerate}
     \item \textbf{Ưu thế của \texttt{Global LightGBM} bậc lịch sử nội tại $A$:} Mô hình đạt $\mathrm{Pooled\ MAE}$ thấp nhất toàn thực nghiệm là \textbf{$4{,}3230\text{ ms}$} ($\mathrm{Macro\ MAE} = 4{,}6464\text{ ms}$, $\mathrm{sMAPE} = 9{,}08\%$), giảm $12{,}58\%$ sai số so với \texttt{Persistence} ($4{,}9450\text{ ms}$) và vượt qua \texttt{MovingAverage} 5 phút ($4{,}3473\text{ ms}$, $\mathrm{sMAPE} = 9{,}70\%$), 15 phút ($4{,}3709\text{ ms}$) và 30 phút ($4{,}5276\text{ ms}$). Trong vùng đột biến \texttt{Val-P95}, các đường trung bình ngắn hạn không biến đổi logarit (\texttt{Persistence} $9{,}6060\text{ ms}$, \texttt{MA-5m} $9{,}6982\text{ ms}$) bám sát biên độ đỉnh tức thời nhanh hơn ước lượng trung vị $L_1$ của \texttt{LightGBM} ($11{,}1014$--$12{,}3872\text{ ms}$), thể hiện trực quan qua quỹ đạo mẫu tại Hình~\ref{fig:rq2_ci_traj} (phải).
     \item \textbf{Hiệu ứng khử nhiễu $A_{\text{id}}$ và đóng góp của đồng trú $C$:} Trên 108 phút Test cuối cửa sổ 12 giờ, bước $A \to A_{\text{id}}$ làm $\mathrm{Pooled\ MAE}$ của \texttt{LightGBM} tăng nhẹ ($\Delta\mathrm{MAE} = -0{,}1512\text{ ms}$, CI $95\%$ $[-0{,}1726, -0{,}1119]$, $p_{\text{Holm}} = 2{,}41\times 10^{-17}$, $r_{\text{rb}} = -0{,}2893$), chiếm tới $88{,}8\%$ trong tổng mức lệch $\Delta\mathrm{MAE}(A \to B) = -0{,}1702\text{ ms}$ do sự trượt mặt bằng độ trễ giữa đầu và cuối cửa sổ 12 giờ. Hai bước mở rộng đồ thị $A_{\text{id}} \to B$ ($\Delta\mathrm{MAE} = -0{,}0190\text{ ms}$, CI $[-0{,}0386, +0{,}0174]$) và $B \to B_{\text{dynamic}}$ ($\Delta\mathrm{MAE} = -0{,}0169\text{ ms}$, CI $[-0{,}0450, +0{,}0006]$) đều có khoảng tin cậy bootstrap cắt qua $0$, cho thấy thông tin topo chưa tạo mức giảm MAE gộp ổn định trên bước dự báo 1 phút. Ngược lại, bước bổ sung đồng trú vật lý $B_{\text{dynamic}} \to C$ cải thiện rõ rệt $\mathrm{Pooled\ MAE}$ thêm \textbf{$+0{,}0497\text{ ms}$} ($4{,}5102 \to 4{,}4605\text{ ms}$, CI $95\%$ dương hoàn toàn $[+0{,}0299, +0{,}0674]\text{ ms}$ trên Hình~\ref{fig:rq2_ci_traj} trái; $p_{\text{Holm}} = 0{,}0528$ sát ngưỡng $0{,}05$ ở cấp dịch vụ) và đưa bậc $C$ đạt \textbf{$\mathrm{Pooled\ RMSE}$ thấp nhất trong họ LightGBM là $28{,}4982\text{ ms}$} (tốt hơn $28{,}9117\text{ ms}$ của bậc $A$).
@@ -389,7 +461,7 @@ Nhóm 50\% cuối (ngoại vi) & 523 & 0,000063 & 3.183,47 & 150,72 & 47,049 & 1
 
 \begin{table}[htbp]
 \centering\footnotesize\setlength{\tabcolsep}{4.2pt}
-\caption{Kết quả dự báo độ trễ RPC phút kế tiếp trên Common Cohort tập Test ($123.626$ mẫu, $1.171$ dịch vụ Macro, \texttt{run\_id = train\_a6972331392645269fd8d4ad8a73a761}).}
+\caption{Kết quả dự báo độ trễ RPC phút kế tiếp trên Common Cohort tập Test ($123.626$ mẫu, $1.171$ dịch vụ Macro).}
 \label{tab:rq2_metrics}
 \resizebox{\linewidth}{!}{%
 \begin{tabular}{@{}llrrrrr@{}}
@@ -439,10 +511,16 @@ $A \to C$ (toàn thang 5 bậc) & $-0{,}1375$ & $[-0{,}1532,\; -0{,}1067]$ & $2{
 
 \begin{figure}[htbp]
     \centering
-    \includegraphics[width=0.53\linewidth]{../reports/figures/rq2_ablation_mae_bar.png}\hfill
-    \includegraphics[width=0.45\linewidth]{../reports/figures/rq2_spike_regime_comparison.png}
-    \caption{So sánh MAE gộp tách hai thang giữa LightGBM cùng đường cơ sở và Ridge (trái), và MAE toàn tập Test đối chiếu vùng đột biến Val-P95 (phải).}
-    \label{fig:rq2_ablation_spike}
+    \includegraphics[width=0.95\linewidth]{../reports/figures/rq2_ablation_mae_bar.png}
+    \caption{So sánh $\mathrm{Pooled\ MAE}$ trên Common Cohort ($123.626$ dòng Test) tách riêng thang đo cho Global LightGBM cùng hai đường cơ sở (trái) và hồi quy Ridge bị khuếch đại qua phép nghịch đảo \texttt{expm1} (phải).}
+    \label{fig:rq2_ablation}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.78\linewidth]{../reports/figures/rq2_spike_regime_comparison.png}
+    \caption{Đối chiếu $\mathrm{MAE}$ của Global LightGBM trên toàn tập Test và trên vùng đột biến đạt hoặc vượt ngưỡng \texttt{Val-P95} theo dịch vụ ($11.133$ mẫu $= 9{,}01\%$), kèm hai đường tham chiếu \texttt{Persistence} và \texttt{MA-5m}.}
+    \label{fig:rq2_spike}
 \end{figure}
 
 \begin{figure}[htbp]
@@ -474,37 +552,49 @@ $A \to C$ (toàn thang 5 bậc) & $-0{,}1375$ & $[-0{,}1532,\; -0{,}1067]$ & $2{
 \end{itemize}
 
 \begin{table}[htbp]
-\centering\footnotesize\setlength{\tabcolsep}{3.6pt}
-\caption{Hiệu năng khởi tạo, thực thi sau khởi động ($t_{\mathrm{exec}}$), đỉnh RSS và dung lượng đĩa tạm ở chế độ \texttt{size\_scaling} (4 lõi Spark/DuckDB, 1 lõi Pandas; giới hạn 6 GB).}
+\centering\footnotesize\setlength{\tabcolsep}{4.3pt}
+\caption{Hiệu năng khởi tạo, thực thi sau khởi động ($t_{\mathrm{exec}}$), đỉnh RSS và đĩa tạm ở chế độ \texttt{size\_scaling} (4 lõi Spark/DuckDB, 1 lõi Pandas; giới hạn 6 GB).}
 \label{tab:rq3_summary}
-\resizebox{\linewidth}{!}{%
 \begin{tabular}{@{}lllrrrrrl@{}}
 \toprule
-\textbf{Tác vụ} & \textbf{Tỷ lệ} & \textbf{Công cụ} & \textbf{Khởi tạo (s)} & \textbf{Thực thi (s)} & \textbf{IQR (s)} & \textbf{Đỉnh RSS (MB)} & \textbf{Spill (MB)} & \textbf{Trạng thái} \\
+\textbf{Tác vụ} & \textbf{Tỷ lệ} & \textbf{Công cụ} & \textbf{$t_{\mathrm{init}}$ (s)} & \textbf{$t_{\mathrm{exec}}$ (s)} & \textbf{IQR (s)} & \textbf{RSS (MB)} & \textbf{Spill (MB)} & \textbf{Trạng thái} \\
 \midrule
-\multirow{6}{*}{Tổng hợp metrics} & 10\% & DuckDB / Spark & 0,095 / 13,489 & 20,952 / 36,964 & 2,67 / 0,53 & 3.279,9 / 4.651,6 & 0,0 / 1,4 & ok / ok \\
+\multirow{10}{*}{Tổng hợp metrics} & 10\% & DuckDB & 0,095 & 20,952 & 2,67 & 3.279,9 & 0,0 & ok \\
+ & 10\% & PySpark & 13,489 & 36,964 & 0,53 & 4.651,6 & 1,4 & ok \\
  & 10\% & Pandas & 0,002 & 102,479 & 3,87 & 6.265,6 & NA & ok \\
- & 25\% & DuckDB / Spark & 0,095 / 12,188 & 74,475 / 92,067 & 6,75 / 2,00 & 6.038,8 / 4.264,5 & 2.688,1 / 92,5 & ok / ok \\
- & 50\% & DuckDB / Spark & 0,091 / 12,487 & 201,603 / 192,812 & 13,93 / 13,51 & 6.104,5 / 4.199,8 & 6.809,7 / 190,1 & ok / ok \\
- & 100\% & DuckDB / Spark & 0,107 / 12,822 & 463,977 / 463,185 & 16,35 / 76,12 & 6.192,7 / 4.585,3 & 15.257,3 / 389,1 & ok / ok \\
- & 25--100\% & Pandas & --- & --- & --- & 7.068,0--7.072,1 & NA & oom (3 ô) \\
+ & 25\% & DuckDB & 0,095 & 74,475 & 6,75 & 6.038,8 & 2.688,1 & ok \\
+ & 25\% & PySpark & 12,188 & 92,067 & 2,00 & 4.264,5 & 92,5 & ok \\
+ & 50\% & DuckDB & 0,091 & 201,603 & 13,93 & 6.104,5 & 6.809,7 & ok \\
+ & 50\% & PySpark & 12,487 & 192,812 & 13,51 & 4.199,8 & 190,1 & ok \\
+ & 100\% & DuckDB & 0,107 & 463,977 & 16,35 & 6.192,7 & 15.257,3 & ok \\
+ & 100\% & PySpark & 12,822 & \textbf{463,185} & 76,12 & \textbf{4.585,3} & \textbf{389,1} & ok \\
+ & 25--100\% & Pandas (3 mức) & --- & --- & --- & 7.068,0--7.072,1 & NA & oom (3 ô) \\
 \midrule
-\multirow{6}{*}{Ghép 3 bảng} & 10\% & DuckDB / Spark & 0,127 / 13,071 & 28,257 / 52,078 & 1,45 / 2,70 & 3.927,1 / 3.746,5 & 0,0 / 199,6 & ok / ok \\
+\multirow{10}{*}{Ghép 3 bảng} & 10\% & DuckDB & 0,127 & 28,257 & 1,45 & 3.927,1 & 0,0 & ok \\
+ & 10\% & PySpark & 13,071 & 52,078 & 2,70 & 3.746,5 & 199,6 & ok \\
  & 10\% & Pandas & 0,001 & 155,599 & 1,50 & 6.747,7 & NA & ok \\
- & 25\% & DuckDB / Spark & 0,104 / 13,991 & 94,457 / 159,561 & 8,78 / 12,92 & 5.859,1 / 3.779,9 & 3.310,1 / 374,9 & ok / ok \\
- & 50\% & DuckDB / Spark & 0,136 / 13,131 & 228,162 / 331,148 & 5,20 / 28,15 & 6.143,9 / 3.318,7 & 7.367,1 / 734,8 & ok / ok \\
- & 100\% & DuckDB / Spark & 0,227 / 13,707 & 516,356 / 1.014,953 & 10,87 / 121,95 & 6.246,1 / 5.423,6 & 15.497,1 / 1.096,0 & ok / ok \\
- & 25--100\% & Pandas & --- & --- & --- & 7.069,2--7.075,3 & NA & oom (3 ô) \\
+ & 25\% & DuckDB & 0,104 & 94,457 & 8,78 & 5.859,1 & 3.310,1 & ok \\
+ & 25\% & PySpark & 13,991 & 159,561 & 12,92 & 3.779,9 & 374,9 & ok \\
+ & 50\% & DuckDB & 0,136 & 228,162 & 5,20 & 6.143,9 & 7.367,1 & ok \\
+ & 50\% & PySpark & 13,131 & 331,148 & 28,15 & 3.318,7 & 734,8 & ok \\
+ & 100\% & DuckDB & 0,227 & \textbf{516,356} & 10,87 & 6.246,1 & 15.497,1 & ok \\
+ & 100\% & PySpark & 13,707 & 1.014,953 & 121,95 & \textbf{5.423,6} & \textbf{1.096,0} & ok \\
+ & 25--100\% & Pandas (3 mức) & --- & --- & --- & 7.069,2--7.075,3 & NA & oom (3 ô) \\
 \midrule
-\multirow{6}{*}{Tổng hợp cạnh} & 10\% & DuckDB / Spark & 0,152 / 12,077 & 2,400 / 9,854 & 0,23 / 0,12 & 242,4 / 1.547,9 & 0,0 / 0,0 & ok / ok \\
+\multirow{12}{*}{Tổng hợp cạnh} & 10\% & DuckDB & 0,152 & 2,400 & 0,23 & 242,4 & 0,0 & ok \\
+ & 10\% & PySpark & 12,077 & 9,854 & 0,12 & 1.547,9 & 0,0 & ok \\
  & 10\% & Pandas & 0,000 & 16,505 & 0,58 & 1.787,7 & NA & ok \\
- & 25\% & DuckDB / Spark / Pandas & 0,154 / 13,070 / 0,000 & 4,845 / 15,280 / 40,491 & 0,24 / 0,32 / 1,19 & 269,5 / 1.718,6 / 3.622,5 & 0,0 / 1,8 / NA & ok / ok / ok \\
- & 50\% & DuckDB / Spark / Pandas & 0,162 / 12,424 / 0,000 & 8,856 / 21,150 / 88,622 & 0,28 / 0,52 / 2,00 & 295,8 / 2.138,4 / 6.597,6 & 0,0 / 3,2 / NA & ok / ok / ok \\
- & 100\% & DuckDB / Spark & 0,162 / 12,564 & 17,219 / 40,934 & 0,27 / 0,68 & 337,1 / 1.937,6 & 0,0 / 5,8 & ok / ok \\
+ & 25\% & DuckDB & 0,154 & 4,845 & 0,24 & 269,5 & 0,0 & ok \\
+ & 25\% & PySpark & 13,070 & 15,280 & 0,32 & 1.718,6 & 1,8 & ok \\
+ & 25\% & Pandas & 0,000 & 40,491 & 1,19 & 3.622,5 & NA & ok \\
+ & 50\% & DuckDB & 0,162 & 8,856 & 0,28 & 295,8 & 0,0 & ok \\
+ & 50\% & PySpark & 12,424 & 21,150 & 0,52 & 2.138,4 & 3,2 & ok \\
+ & 50\% & Pandas & 0,000 & 88,622 & 2,00 & 6.597,6 & NA & ok \\
+ & 100\% & DuckDB & 0,162 & \textbf{17,219} & 0,27 & \textbf{337,1} & \textbf{0,0} & ok \\
+ & 100\% & PySpark & 12,564 & 40,934 & 0,68 & 1.937,6 & 5,8 & ok \\
  & 100\% & Pandas & --- & --- & --- & 7.073,1 & NA & oom (1 ô) \\
 \bottomrule
-\end{tabular}%
-}
+\end{tabular}
 \end{table}
 
 \begin{figure}[htbp]
@@ -568,7 +658,7 @@ $A \to C$ (toàn thang 5 bậc) & $-0{,}1375$ & $[-0{,}1532,\; -0{,}1067]$ & $2{
 % =============================================================================
 
 \subsection{Khả năng tái lập và Dashboard trực quan ngoại tuyến}
-Toàn bộ tham số đường dẫn tương đối, hạt giống ngẫu nhiên (\texttt{seed = 1217}), ngưỡng kiểm soát và siêu tham số đều được quản lý tập trung qua 5 tệp YAML trong \path{configs/}. Hệ thống duy trì bốn lớp bảo chứng chất lượng: (i) bảng kiểm kê SHA-256 cho 238 tệp đầu vào (\path{bronze_manifest.json}); (ii) ba cổng nghiệm thu tự động \texttt{T45a} (chống rò rỉ Gold), \texttt{T45b} (đồng nhất khóa dự báo Test) và \texttt{T45c} (đối soát đủ 13 báo cáo nền, 19 bảng hậu 12 giờ, 12+ hình và 0 rò rỉ đường dẫn máy cá nhân); (iii) bộ kiểm thử tự động ($375$ kiểm thử vượt qua, $5$ bỏ qua do yêu cầu Java $\ge 17$ và POSIX) kèm kịch bản kiểm toán số liệu báo cáo \path{scripts/audit_report_numbers.py}; và (iv) ứng dụng \texttt{Streamlit} 4 tab (\path{dashboard/app.py}) vận hành hoàn toàn ngoại tuyến trên máy $8\text{ GB}$ RAM (đỉnh bộ nhớ thực đo $252{,}34\text{ MB}$), cho phép hội đồng kiểm tra trực tiếp phân tầng dịch vụ RQ1, quỹ đạo dự báo từng dịch vụ từ lát \texttt{predictions\_test\_only.parquet} ($25{,}54\text{ MiB}$) và lọc động 52 cấu hình RQ3.
+Toàn bộ tham số đường dẫn tương đối, hạt giống ngẫu nhiên (\texttt{seed = 1217}), ngưỡng kiểm soát và siêu tham số đều được quản lý tập trung qua 5 tệp YAML trong \path{configs/}. Hệ thống duy trì bốn lớp bảo chứng chất lượng: (i) bảng kiểm kê SHA-256 cho 238 tệp đầu vào (\path{bronze_manifest.json}); (ii) ba cổng nghiệm thu tự động \texttt{T45a} (chống rò rỉ Gold), \texttt{T45b} (đồng nhất khóa dự báo Test) và \texttt{T45c} (đối soát đủ 13 báo cáo nền, 19 bảng hậu 12 giờ, 14 biểu đồ và 0 rò rỉ đường dẫn máy cá nhân); (iii) bộ kiểm thử tự động ($375$ kiểm thử vượt qua, $5$ bỏ qua do yêu cầu Java $\ge 17$ và POSIX) kèm kịch bản kiểm toán số liệu báo cáo \path{scripts/audit_report_numbers.py}; và (iv) ứng dụng \texttt{Streamlit} 4 tab (\path{dashboard/app.py}) vận hành hoàn toàn ngoại tuyến trên máy $8\text{ GB}$ RAM (đỉnh bộ nhớ thực đo $252{,}34\text{ MB}$), cho phép hội đồng kiểm tra trực tiếp phân tầng dịch vụ RQ1, quỹ đạo dự báo từng dịch vụ từ lát \texttt{predictions\_test\_only.parquet} ($25{,}54\text{ MiB}$) và lọc động 52 cấu hình RQ3.
 
 \subsection{Các đe dọa đối với giá trị hiệu lực (Threats to Validity)}
 \begin{itemize}
