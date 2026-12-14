@@ -7,9 +7,11 @@ import base64
 import json
 from pathlib import Path
 import py_compile
+from runpy import run_path
 from shutil import copyfile
 import warnings
 
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -17,6 +19,53 @@ import pytest
 from ie212.dashboard_data import load_dashboard_bundle, load_predictions_preview, resolve_artifacts_root
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_rq3_full_summary_and_filters() -> None:
+    pytest.importorskip("streamlit")
+    app = run_path(str(REPO_ROOT / "dashboard/app.py"))
+    summary = pd.read_csv(REPO_ROOT / "reports/tables/rq3_benchmark_summary.csv")
+    checks = [{"passed": True} for _ in range(12)]
+    assert app["_rq3_metrics"](summary, checks) == {
+        "Configurations": 52, "OK": 45, "OOM": 7, "Equivalence": "12/12"
+    }
+    checks[0]["passed"] = False
+    assert app["_rq3_metrics"](summary, checks)["Equivalence"] == "11/12"
+    filtered = app["_filter_rq3"]
+    assert filtered(summary, "All", "All").equals(summary)
+    assert len(filtered(summary, "size_scaling", "All")) == 36
+    assert len(filtered(summary, "All", "pandas")) == 12
+    spark = filtered(summary, "core_scaling", "spark")
+    assert len(spark) == 8
+    assert spark["engine"].eq("spark").all() and spark["mode"].eq("core_scaling").all()
+    assert filtered(summary, "core_scaling", "pandas").empty
+    warn = app["_rq3_consistency_warning"]
+    full_checks = [
+        {"workload": w, "fraction": f, "engines_compared": sorted(g["engine"].astype(str)), "passed": True}
+        for (w, f), g in summary[(summary["mode"] == "size_scaling") & (summary["status"] == "ok")].groupby(
+            ["workload", "fraction"]
+        )
+        if len(g) >= 2
+    ]
+    assert warn(summary, full_checks, {"scope_note": "full_12h_production"}) is None
+    assert "scope mismatch" in (warn(summary, full_checks, {"scope_note": "sample_10m"}) or "")
+    assert "equivalence groups" in (warn(summary, full_checks[:4], {"scope_note": "full_12h_production"}) or "")
+    # Single-engine check entries must not inflate multi-engine KPI or trigger false mismatch warnings
+    single_check = {"workload": "aggregate_metrics", "fraction": 0.25, "engines_compared": ["duckdb"], "passed": True}
+    assert app["_rq3_metrics"](summary, [*full_checks, single_check])["Equivalence"] == "12/12"
+    assert warn(summary, [*full_checks, single_check], {"scope_note": "full_12h_production"}) is None
+    wrong_engine = [dict(full_checks[0], engines_compared=["duckdb", "pandas"]), *full_checks[1:]]
+    assert "equivalence groups" in (warn(summary, wrong_engine, {"scope_note": "full_12h_production"}) or "")
+
+
+@pytest.mark.parametrize("summary, checks", [(None, None), (pd.DataFrame(), [])])
+def test_rq3_missing_inputs(summary, checks) -> None:
+    pytest.importorskip("streamlit")
+    app = run_path(str(REPO_ROOT / "dashboard/app.py"))
+    assert app["_rq3_metrics"](summary, checks) == {
+        "Configurations": 0, "OK": 0, "OOM": 0, "Equivalence": "0/0"
+    }
+    assert app["_filter_rq3"](summary, "core_scaling", "spark").empty
 
 
 def test_dashboard_app_syntax_and_imports() -> None:

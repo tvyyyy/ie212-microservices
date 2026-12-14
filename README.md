@@ -16,17 +16,19 @@ The study combines descriptive graph analysis, next-minute mean RPC response-tim
 
 ## Implementation Status
 
-As of **2 December 2026**, the Docker Linux stack, Spark/DuckDB Iceberg smoke test, source/sample data audits (`T02`, `T06`, `T07`, `T10` on 10,532,550 sample rows), and all Medallion/RQ pipeline stages (`Bronze -> Silver -> Gold SQL -> RQ1/RQ2/RQ3 -> Streamlit Dashboard`) have been implemented and verified via automated tests (`tmp_path` unit and E2E suites). Full 12-hour OSS + 200-partition CASPER production execution on the primary Docker host (Vy's `D:` drive) remains the next runtime milestone. See [task evidence](reports/data_quality/t06_sample_profile.md), [sampling scope](docs/sampling_plan.md), and [Silver runbook](docs/silver_metrics_runbook.md).
+**14 December 2026** — `full_12h_production` completed with T45a, T45b and T45c PASS. The full test suite verified **375 passed and 5 skipped** on Windows/Java 8 (4 tests require Java >= 17 for local PySpark in `tests/test_silver_metrics.py`, and 1 test requires POSIX process groups in `tests/test_benchmarks.py`). [RQ3](reports/tables/rq3_benchmark_summary.csv) recorded **52/52 configurations** (45 `ok`, 7 Pandas `oom`) and **12/12 checksum equivalence checks PASS**. See the [RQ2 metrics](reports/tables/rq2_metrics_summary.csv) and [benchmark design](docs/benchmark_design.md).
+
+**Storage boundary.** T10 verified eight Silver telemetry tables through Iceberg REST on the 10-minute sample. [Full 12h Gold SQL and RQ3](reports/data_quality/data_quality_v1.md#L93) read telemetry directly from Bronze OSS Parquet and Silver `calls_canonical` ZSTD Parquet snapshots from all 200 CASPER partitions.
 
 ## Research Questions
 
-| Question | Objective | Planned evidence |
+| Question | Objective | Evidence |
 | --- | --- | --- |
 | **RQ1 — Dependency structure and service importance** | Characterize trace-level call graphs and service dependency networks; examine relationships between structural importance, load, resources, and latency. | Trace size and depth; communication types by depth; degree distributions; load concentration and load inequality; centrality rankings (`Degree`, `PageRank`, `Approximate Betweenness`, `K-core`); candidate **Burr** distribution fitting (accounting for discreteness and Luo et al.'s 99th-percentile tail truncation) and qualitative comparison with prior studies. |
 | **RQ2 — Predictive value of graph and co-location features** | Determine whether graph structure and co-located resource activity improve next-minute mean RPC latency prediction beyond service history. | Persistence and Moving Average baselines; Ridge Regression and Global LightGBM; A/B/C ablation on a common cohort with effect size and paired Wilcoxon signed-rank + Holm correction where applicable; pooled and per-service MAE and RMSE. Conditional extensions: P95 from individual observed calls and threshold/hypothetical SLO alerts (`PR-AUC`, precision, recall, F1, alert rate). |
 | **RQ3 — Data processing performance** | Compare Spark, DuckDB, and Pandas on equivalent workloads as input size increases under controlled resource limits. | Runtime, peak memory, measurable spill (or `NA`), result-equivalence checks, repeated measurements (≥3 runs), 1/2/4/8-core scaling on a representative parallelizable workload, and explicit OOM/timeout/unsupported records. |
 
-## Proposed Pipeline
+## Pipeline
 
 ```mermaid
 flowchart TB
@@ -43,12 +45,13 @@ flowchart TB
     metrics --> ingest
     calls --> ingest
 
-    bronze["Bronze — MinIO<br/>Immutable raw inputs<br/>Partitioned Parquet and file lineage"]
-    silver["Silver — Iceberg REST (metrics) & Python/PyArrow ZSTD Parquet (calls/traces)<br/>DuckDB traceid scan/sort; 6-rpctype normalization & quality flags<br/>Caller/callee separation, deduplication, and trace-tree validation<br/>30s-to-60s time alignment and entity joins"]
+    bronze["Bronze — Parquet<br/>Immutable raw inputs<br/>Partitioned Parquet and file lineage"]
+    silver["Silver — Iceberg REST (T10 sample) & Python/PyArrow ZSTD Parquet (calls/traces)<br/>DuckDB traceid scan/sort; 6-rpctype normalization & quality flags<br/>Caller/callee separation, deduplication, and trace-tree validation<br/>30s-to-60s time alignment and entity joins"]
     gold["Gold — Out-of-core DuckDB SQL Parquet<br/>Trace statistics and service edges<br/>Service-minute metrics and next-minute labels"]
     ingest --> bronze
     bronze -->|"PySpark / DuckDB + PyArrow"| silver
-    silver -->|"DuckDB SQL"| gold
+    bronze -->|"12h OSS telemetry"| gold
+    silver -->|"CASPER calls"| gold
 
     fullgraph["Descriptive graph<br/>Full observation window"]
     traingraph["Predictive graph<br/>Training data only"]
@@ -68,7 +71,7 @@ flowchart TB
     features --> rq2
     rq2 -.-> ext
     bronze --> benchinput
-    silver --> benchinput
+    silver -->|"CASPER calls"| benchinput
     benchinput --> rq3
 
     outputs["Research outputs<br/>Quality reports, tables, figures, models, and predictions<br/>Streamlit dashboard, XeLaTeX report, reproducibility docs"]
@@ -79,9 +82,7 @@ flowchart TB
     style ext stroke-dasharray: 5 5
 ```
 
-MinIO provides object storage (`9000`/`9001`), Parquet provides the columnar file representation, and Apache Iceberg manages the 8 Silver telemetry tables (`node`, `ms_resource`, `ms_rt_qps`, their quarantine tables, and minute projections) through an **Iceberg REST Catalog** (`8181`, backed by `s3://silver/warehouse`) deployed on Docker Linux on the primary execution host. **PySpark 4.1.4** (`iceberg-spark-runtime-4.1_2.13:1.11.0`) executes Silver telemetry ETL (exporting local ZSTD Parquet snapshots alongside Iceberg tables) and Spark RQ3 workloads, while **DuckDB 2.0.1** scans and sorts CASPER partitions by `traceid` for **Python/PyArrow** (`silver/calls.py`, `silver/traces.py`) to normalize all 6 `rpctype`s and validate connected trace trees into Silver ZSTD Parquet snapshots (`T13/T14`), and executes out-of-core Gold SQL aggregation (`T17–T20, T24`) and causal feature engineering (`T25–T26`) directly on ZSTD Parquet snapshots, and **NetworKit 11.3** computes all four centrality measures (`Degree`, `PageRank`, `EstimateBetweenness`, `CoreDecomposition`) on Python 3.12. The Spark deployment operates locally; distributed multi-node scalability claims require separate empirical evidence.
-
-RQ3 evaluates transformations on fixed, documented ZSTD Parquet snapshots from Bronze/Silver (`artifacts/full12h/`). Native DuckDB `iceberg_scan('s3://...')` via REST catalog `ATTACH` was validated in `T08`; because Gold tables and Silver calls are persisted directly as Parquet snapshots rather than Iceberg tables in `s3://gold`, RQ3 compares DuckDB, Pandas, and PySpark directly over the shared Parquet snapshots so no separate catalog-export step confounds engine timings.
+MinIO hosts the T10 Iceberg warehouse. T08 verified DuckDB catalog access separately. In production, DuckDB scans CASPER partitions by `traceid`, Python/PyArrow pairs and validates calls, and DuckDB runs out-of-core Gold SQL. RQ3 measures local Parquet processing on a single host. The [benchmark design](docs/benchmark_design.md) documents the filesystem exception for five full-size Spark joins.
 
 ## Data and Experimental Methodology
 
@@ -109,9 +110,7 @@ The full-window graph used for descriptive RQ1 analysis will be maintained separ
 
 ### Processing benchmarks
 
-The workloads comprise service-minute metric aggregation, joins between metrics and container/host resources, and service-edge aggregation. Each engine will process **10%, 25%, 50%, and 100% of the declared benchmark input**, subject to feasible resource limits. These percentages do not imply coverage of the entire Alibaba dataset.
-
-Output equivalence will be checked before performance comparisons. Each configuration will be executed at least three times, with resource limits, cache policy, materialization, and measurement boundaries documented. Runtime, peak memory, and measurable spill will be retained alongside out-of-memory, timeout, and unsupported-operation outcomes. A separate experiment will consider 1/2/4/8 cores where hardware and engine capabilities permit meaningful parallel execution.
+The 36 size-scaling configurations cover service-minute aggregation, resource joins and service-edge aggregation at 10%, 25%, 50% and 100% of the declared input. The 16 core-scaling configurations cover full-size joins and edges on Spark and DuckDB at 1/2/4/8 cores. Speedups use the one-core baseline from the same sweep.
 
 ### Scope and limitations
 
@@ -179,7 +178,14 @@ The authoritative project specification (`metadata.txt`), implementation guide (
 
 Technical documentation is maintained in a flat `docs/` directory (`docs/main.tex` compiled with **XeLaTeX**). Analytical figures and tables belong in `reports/figures/` and `reports/tables/`, referenced through `../reports/figures/` and `../reports/tables/`. The interactive 4-tab explorer is implemented in `dashboard/app.py` using **Streamlit**.
 
-Reproducibility records will include data manifests, seeds, sampling scope, environment versions, resource budgets, split boundaries, model parameters, graph snapshots, and benchmark conditions. Results will be reported as measured, including cases where additional features do not improve prediction or a single-machine engine outperforms Spark.
+Regenerate the RQ2/RQ3 figures and [core scaling table](reports/tables/rq3_core_scaling_summary.tex) from saved results without rerunning training or benchmarks.
+
+```bash
+python scripts/regenerate_rq2_rq3_assets.py \
+  --rq2-metrics-csv reports/tables/rq2_metrics_summary.csv \
+  --rq3-summary-json artifacts/full12h/benchmarks/rq3_summary.json \
+  --figures-dir reports/figures --tables-dir reports/tables
+```
 
 ## References
 
@@ -204,67 +210,62 @@ All six Medallion/RQ pipeline stages and unit/E2E test suites have been implemen
 - **Stage Gate T45a (`scripts/run_stage_gate_t45a.py`, `ie212.quality.leakage_audit.verify_gold_parquet_dir_sql`)**: SQL-backed verification preserving valid zero-MCR recovery transitions while blocking zero-imputed targets, gap jumps, duplicate keys, split overlaps, warmup leakage, and Issue #119 expressions.
 - **RQ1 Graph & Sensitivity (`scripts/run_graphs.py`, `src/ie212/graphs/`)**: Normalized discrete truncated Burr XII / LogNormal / Exponential / Power-Law MLE over `{1..cutoff}`, multi-start `L-BFGS-B`, NetworKit `SinkHandling.DistributeSinks` PageRank, out-of-core SQL 4-curve degree computation, `in_call_count` load concentration, and `rq1_sensitivity.json` (`full_graph` vs `stateless_only`, trace completeness cohorts, partition convergence).
 - **RQ2 Causal Forecasting & Evaluation (`scripts/run_features.py`, `scripts/run_train.py`, `scripts/run_evaluate.py`)**: Causal millisecond `RANGE` windows, expanding pre-`t` (60-min cadence) / warmup-only graphs, 5-level ablation ladder (`A -> A_id -> B -> B_dynamic -> C`), `Persistence`, `MovingAverage`, `Ridge`, deterministic `GlobalLightGBM` (`seed=1217`, `log1p`, identical trial budget), Stage Gate T45b common-cohort parity check, Holm-Wilcoxon + 15-min moving-block bootstrap CIs, and conditional super-service `p95` + hypothetical SLO alerts.
-- **RQ3 Isolated Benchmarks (`scripts/run_benchmark.py`, `src/ie212/benchmarks/`)**: Separate subprocess workers per `(engine, workload, fraction, cores)` cell with atomic JSON IPC, 25ms recursive process-tree RSS and temporary spill (`spill_mb`) polling (Linux `/proc` + JVM / Windows `psapi` / `psutil`), sargable Parquet pushdown, Java < 17 graceful skip (`skipped_java_lt_17`), and checksum equivalence audit.
+- **RQ3 Isolated Benchmarks (`scripts/run_benchmark.py`, `src/ie212/benchmarks/`)**: Separate subprocess workers per `(engine, workload, fraction, cores)` cell with atomic JSON IPC, 25 ms process-tree RSS sampling, [spill polling](docs/benchmark_design.md#resources-and-measurement) every 25 ms for the 39 retained baseline cells and every 500 ms for the 12 Spark recovery cells carrying recovery metadata (the recovered 1-core DuckDB join cell does not record runner-version metadata in `rq3_summary.json`), sargable Parquet pushdown, Java < 17 graceful skip (`skipped_java_lt_17`), and checksum equivalence audit.
 - **Dashboard & Academic Report**: 4-tab Explorer (`dashboard/app.py`), 300 DPI architecture diagram (`reports/figures/pipeline.png`), and XeLaTeX report (`docs/main.tex` with `\IfFileExists` guards for full 12h tables/figures).
 
 ---
 
-## Full 12h Production Execution Runbook on Vy's Host (`D:` Drive)
+## Full 12h Production Execution Runbook
 
-Vy's Windows 11 + Docker Desktop (WSL2) machine has ~154 GB free on `D:` and ~21.8 GB free on `C:`. **Do NOT store MinIO/Iceberg/Spark volumes or Parquet artifacts on `C:`.**
+### 1. Configure Docker Desktop and WSL2
 
-### 1. Cap WSL2 Memory & Place Repo/Volumes on `D:`
-Create or update `C:\Users\<VyUser>\.wslconfig`:
+Place the repository and volumes on storage with enough free space for Parquet and shuffle files. Example user-level `.wslconfig` settings
+
 ```ini
 [wsl2]
 memory=10GB
 processors=8
 swap=4GB
 ```
-Restart WSL2 once (`wsl --shutdown` in PowerShell), then clone/pull onto `D:\ie212-microservices` (or `<REPO_ON_D_DRIVE>`), create `D:\ie212_data\docker_volumes\{minio,iceberg-rest,spark-tmp}`, and configure `.env`:
+Restart WSL2 with `wsl --shutdown` in PowerShell. Configure `.env` from `.env.example` at the repository root.
+
 ```env
 MINIO_ROOT_USER=ie212admin
 MINIO_ROOT_PASSWORD=<strong-password>
-IE212_DOCKER_DATA_DIR=D:/ie212_data/docker_volumes
+IE212_DOCKER_DATA_DIR=./.docker-volumes
 SPARK_DRIVER_MEMORY=6g
 SPARK_EXECUTOR_MEMORY=2g
 ```
 Start the Lakehouse stack:
 ```powershell
-cd D:\ie212-microservices
 docker compose up -d --build
 ```
 
 ### 2. End-to-End 12h Execution Commands (Inside App Container / Linux OpenJDK 17)
-Or run the unified orchestrator inside `ie212-spark` (`bash scripts/run_full_12h.sh`), or execute step-by-step:
+The general orchestrator (`bash scripts/run_full_12h.sh`) also runs Silver telemetry ETL. To use the verified storage boundary with an existing T10 sample report, run these steps inside `ie212-spark`. Step 9 runs a fresh sweep without staging. To reproduce the verified five full-size Spark joins from the saved baseline, use [staged recovery](#rq3-staged-recovery) instead.
+
 ```bash
-# 0. Acquire 200 CASPER partitions into data/raw/mscallgraph/ if not already downloaded
-if ! ls data/raw/mscallgraph/partition_id=*.csv.gz >/dev/null 2>&1; then
+# 0. Acquire all 200 CASPER partitions into data/raw/mscallgraph/ if not already present
+if [ "$(ls -1 data/raw/mscallgraph/partition_id=*.csv.gz 2>/dev/null | wc -l)" -lt 200 ]; then
   python scripts/download_data.py --mode dev
 fi
 
-# 1. Bronze streaming ingestion (full 12h OSS + local CASPER shards, temp downloads in /spark-tmp on D:)
+# 1. Bronze streaming ingestion (full 12h OSS + local CASPER shards, temp downloads in /spark-tmp)
 python scripts/run_bronze.py \
   --stream-full-oss \
   --include-local-casper \
   --download-dir /spark-tmp/bronze_dl \
   --output-dir artifacts/full12h/bronze
 
-# 2. Silver metrics (PySpark 4.1.4 + Iceberg REST) + Silver calls & traces (DuckDB traceid scan/sort + Python/PyArrow 6-rpctype normalization & trace-tree validation)
+# 2. Silver calls and traces from CASPER, retaining the existing T10 sample report
 python scripts/run_silver.py \
-  --mode all \
+  --mode calls \
   --bronze-dir artifacts/full12h/bronze \
   --output-dir artifacts/full12h/silver \
-  --report reports/data_quality/t10_silver_acceptance.json \
   --quality-report-path reports/data_quality/data_quality_v1.md \
   --threads 4 \
-  --shuffle-partitions 64 \
   --memory-limit 6GB \
   --scope-note full_12h_production
-
-python scripts/verify_silver.py \
-  --report reports/data_quality/t10_silver_acceptance.json \
-  --silver-dir artifacts/full12h/silver
 
 # 3. Gold out-of-core SQL aggregation (require >= 80% valid container coverage)
 python scripts/run_gold.py \
@@ -313,7 +314,7 @@ python scripts/run_evaluate.py \
   --gate-report-path reports/data_quality/stage_gate_t45b.md \
   --scope-note full_12h_production
 
-# 9. RQ3 subprocess-isolated benchmarks (DuckDB vs Pandas vs PySpark on OpenJDK 17; 6GB worker cap, 7200s timeout inside 9GB container)
+# 9. RQ3 subprocess-isolated benchmarks (DuckDB vs Pandas vs PySpark on OpenJDK 17; 6GB worker cap, 14400s timeout inside 9GB container)
 python scripts/run_benchmark.py \
   --silver-dir artifacts/full12h/silver \
   --gold-dir artifacts/full12h/gold \
@@ -324,9 +325,30 @@ python scripts/run_benchmark.py \
   --fractions 0.1 0.25 0.5 1.0 \
   --scaling-cores 1 2 4 8 \
   --memory-limit-gb 6 \
-  --timeout-sec 7200 \
+  --timeout-sec 14400 \
   --scope-note full_12h_production
 
 # 10. Launch 4-tab Streamlit Explorer
 streamlit run dashboard/app.py --server.port 8501 --server.address 0.0.0.0
+```
+
+### RQ3 staged recovery
+
+Allow 14,400 s per worker. The one-core Spark join took 8064.792 s including warmup and timed runs (`rq3_summary.json`, `elapsed_sec`).
+
+Recovery requires the companion workspace's `handover/rq3_fix_may_vy/HUONG_DAN_CHAY_LAI_RQ3_CHO_VY.md`, the original baseline and checkpoint under `artifacts/rq3-resume-14400/`, and the pre-materialized telemetry subset cache under `artifacts/rq3-resume-14400/_subsets_resume_cache/` (containing the 10%, 25% and 50% telemetry Parquet subsets required by `checkpoint_runner.py` before smoke testing). Follow sections 0–1 to check disk space, copy the launcher, verify that `_subsets_resume_cache/` is present, and set `$launch`, `$disk` and `$conf` in PowerShell. Use Tier 2 for [Linux input and shuffle staging](docs/benchmark_design.md#storage-and-comparability). Run the cache check, plan and smoke test in the same shell.
+
+```powershell
+if (!(Test-Path 'artifacts\rq3-resume-14400\_subsets_resume_cache')) { throw 'Missing _subsets_resume_cache (10%/25%/50% telemetry Parquet subsets).' }
+$stage = @{ BoundedScratchGb = 50; StageNativeInputs = $true }
+& $launch -Plan -StageNativeInputs -VhdxDrive $disk -SparkExtraConf $conf
+& $launch @stage -SmokeTest -VhdxDrive $disk -SparkExtraConf $conf
+```
+
+After confirming native storage, resume the 13 recovery cells alongside the 39 retained cells. Check the published run ID before opening the dashboard.
+
+```powershell
+$resumeId = $null
+& $launch @stage -RerunAgg01Native -VhdxDrive $disk -MinFreeGb 10 -SparkExtraConf $conf -PublishedRunId ([ref]$resumeId)
+if (!$resumeId) { throw 'Recovery pending. Check the plan before resuming.' }
 ```

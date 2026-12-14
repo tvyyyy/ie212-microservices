@@ -13,16 +13,17 @@
 
 ### 1.1 Kiểm tra nhanh trạng thái dữ liệu và cổng kiểm toán `T45c`
 
-Từ thư mục gốc workspace điều phối, xác nhận cổng hậu kiểm `T45c` đạt `PASS` (`0` lỗi, đủ `13` báo cáo nền, `18` bảng và `12` hình hậu 12h):
+Từ thư mục gốc workspace điều phối, xác nhận cổng hậu kiểm `T45c` đạt `PASS` trên gói kết quả 12 giờ:
 
 ```powershell
 python tools\verify_t45c_post_12h.py
 ```
 
-Kiểm tra sự hiện diện của lát dự báo tập Test phục vụ biểu đồ tương tác ở Tab 3 (đứng tại thư mục gốc repository `ie212-microservices`):
+Tại thư mục gốc `ie212-microservices`, kiểm tra lát dự báo Tab 3 và kết quả đối chiếu Tab 4. Nếu thiếu JSON, KPI `Equivalence` hiển thị `0/0` dù CSV có đủ 52 cấu hình.
 
 ```powershell
 Test-Path artifacts\full12h\models\predictions_test_only.parquet
+Test-Path artifacts\full12h\benchmarks\rq3_equivalence_check.json
 ```
 
 ### 1.2 Khởi động ứng dụng Streamlit
@@ -108,26 +109,28 @@ Get-NetTCPConnection -LocalPort 8501 -State Listen -ErrorAction SilentlyContinue
 
 ### 2.4 Phút `4:30 – 6:00` | `Tab 4: 4. RQ3 Engine Benchmarks`
 
-1. **Thao tác trên giao diện:**
-   - Nhấp chọn `4. RQ3 Engine Benchmarks`.
-   - Chỉ vào khung JSON `Output Equivalence Checksum Audit`, sau đó thao tác trên bảng `rq3_benchmark_summary` (nhấp nút `Search` trên thanh công cụ bảng để lọc nhanh theo `aggregate_edges` hoặc `join_metrics_resources_host`, hoặc nhấp `Show/hide columns` để cho hội đồng thấy đầy đủ các cột `t_init_sec`, `t_exec_median_sec`, `peak_rss_mb`, `spill_mb`, `speedup`).
-   - Đối chiếu 3 biểu đồ tổng kết ở cuối trang (`rq3_latency_by_fraction.png`, `rq3_peak_rss_by_fraction.png`, `rq3_core_scaling_speedup.png`).
-2. **Số liệu thực nghiệm cần nhấn mạnh:**
-   - Toàn bộ phép đo RQ3 chạy trong tiến trình con cô lập (`subprocess`), lấy mẫu `Peak RSS` cây tiến trình mỗi `25 ms` và chỉ chấp nhận số đo thời gian sau khi vượt qua kiểm tra đối soát `row_count`/checksum (`equivalence_all_passed = true` trên cả 8 cặp đối chứng).
-   - **So sánh theo quy mô dữ liệu (`size_scaling`, 4 lõi):**
-     - Ở mức `10%`, `DuckDB 2.0.1` có chi phí khởi tạo không đáng kể (`t_init = 0,11–0,19 s` so với `11,67–12,90 s` khởi tạo JVM của `PySpark 4.1.4`) và thời gian thực thi trung vị nhanh hơn rõ rệt trên cả 3 tác vụ: `aggregate_metrics` (`14,45 s` so với `117,06 s`, `85.353` dòng), `join_metrics_resources_host` từ bảng 30s gốc (`18,54 s` so với `136,78 s`, `85.353` dòng) và `aggregate_edges` (`1,73 s` so với `6,46 s`, `19.539` dòng).
-     - Ở mức `100%` trên tác vụ tổng hợp đồ thị `aggregate_edges` (`35.259` cạnh), `DuckDB` hoàn thành trong `25,71 s` với `Peak RSS = 336,30 MB`, so với `50,16 s` và `1.681,96 MB` của `PySpark`. Ở tác vụ ghép ba bảng lớn `join_metrics_resources_host` mức `50%` (`422.540` dòng), `DuckDB` hoàn thành trong `266,76 s` (`Peak RSS = 4.931,95 MB`), trong khi ở mức `100%` cả `PySpark` và `DuckDB` đều chạm ngưỡng `timeout` đặt trước cho một lượt chạy đơn máy.
-     - `Pandas 2.3.3` chạm ngưỡng bảo vệ bộ nhớ `oom` (`Peak RSS ~ 5.889–5.930 MB`, vượt ngưỡng an toàn `1,15x` giới hạn `5 GB` dành cho công cụ in-memory) ngay từ quy mô `10%` trên cả 3 workload.
-   - **Quét số lõi (`core_scaling` `1 -> 2 -> 4 -> 8` lõi ở mức `100% aggregate_edges`):** `PySpark 4.1.4` thể hiện khả năng mở rộng theo số lõi nhất quán từ `107,68 s` (1 lõi, `1.124,52 MB`) xuống `54,06 s` (2 lõi, `speedup = 1,992x`), `30,84 s` (4 lõi, `3,492x`) và `20,60 s` (8 lõi, `5,226x`, `2.377,33 MB`). `DuckDB` đạt tốc độ đơn lõi nhanh hơn (`72,09 s`, chỉ tốn `238,32 MB` RAM), nhưng dưới giới hạn bộ nhớ khắt khe của tiến trình con trên máy đơn đã phát sinh trạng thái `oom_or_failed` ở các điểm quét `2/4/8` lõi của lượt chạy này — cho thấy sự đánh đổi thực tế giữa tốc độ gọn nhẹ của công cụ OLAP nhúng và tính chịu tải phân mảnh ổn định của `PySpark`.
+1. **Đọc bốn KPI** trên toàn bộ lượt chạy. `Configurations` ghi nhận 52/52 cấu hình, gồm 45 `OK` và 7 `OOM` của Pandas. `Equivalence` đạt 12/12 PASS. Mở `Output Equivalence Checksum Audit` để kiểm tra trạng thái đối soát (`passed`, `mismatches`, `reference_engine`, `engines_compared`) theo từng cặp workload và tỷ lệ dữ liệu; cột `row_count` hiển thị trực tiếp trong bảng `rq3_benchmark_summary` ngay bên dưới.
+2. **Chọn Mode = size_scaling, Engine = All** để xem 36 cấu hình. Tại 100%, đọc trung vị `t_exec_median_sec` (giây) của [bảng RQ3](../reports/tables/rq3_benchmark_summary.csv). Spark và DuckDB dùng 4 lõi, Pandas dùng 1 lõi.
+
+   | Workload | Spark | DuckDB | Pandas |
+   | --- | ---: | ---: | ---: |
+   | `aggregate_metrics` | 463.1848 | 463.9768 | oom |
+   | `join_metrics_resources_host` | 1014.9528 | 516.3560 | oom |
+   | `aggregate_edges` | 40.9337 | 17.2195 | oom |
+
+   Hai engine gần ngang nhau khi tổng hợp metrics. DuckDB nhanh hơn ở join và edges trong phiên này. Nêu khác biệt lưu trữ ở Câu 9 khi so sánh join. Chọn `pandas` để chỉ ra cả ba workload đều chạy được ở 10%.
+
+3. **Chọn Engine = spark, Mode = core_scaling**. Đối chiếu `peak_rss_mb` và `spill_mb` của join khi tăng từ 4 lên 8 lõi (Câu 10). Đổi Engine về `All` để xem đủ 16 cấu hình. Trên biểu đồ speedup ở 8 lõi, Spark và DuckDB lần lượt đạt 3.885× và 4.042× cho edges, 2.395× và 3.317× cho join. Bộ lọc chỉ thay đổi bảng.
 
 ---
 
 ## 3. Hướng dẫn Trả lời Câu hỏi Phản biện Trọng tâm (Q&A Defense Guide)
 
-### Câu 1: Ranh giới lưu trữ thực tế của kiến trúc Data Lakehouse trong đồ án là gì, có phải mọi bảng đều nằm trong Apache Iceberg không?
+### Câu 1: Toàn bộ dữ liệu 12 giờ có nằm trong Iceberg không?
 
-- **Trả lời trực diện:** Không phải mọi bảng đều nằm trong Iceberg; nhóm thiết kế và mô tả trung thực kiến trúc **Single-Host Hybrid Python Data Lakehouse** phù hợp tài nguyên máy đơn.
-- **Chi tiết kỹ thuật:** `Apache Iceberg 1.11.0` thông qua `Iceberg REST Catalog` và `MinIO` (vận hành bằng `PySpark 4.1.4` với `S3FileIO`) quản lý chính xác **8 bảng telemetry tầng Silver** (`node`, `ms_resource`, `ms_rt_qps`, 3 bảng `*_quarantine`, `node_minute` và `ms_resource_minute`). Đối với dữ liệu lời gọi `200` phân vùng CASPER (`99,72` triệu dòng), `DuckDB` đảm nhận quét và sắp xếp phân vùng theo `traceid`, còn tầng `Python/PyArrow` (`silver/calls.py`, `silver/traces.py`) thực hiện chuẩn hóa 6 `rpctype`, ghép cặp hai phía caller–callee và kiểm định cây trace rồi xuất ra **ZSTD Parquet snapshot** (`calls_canonical`, `calls_ambiguous`, `trace_validation`). Tương tự, các bảng tầng Gold, đặc trưng RQ1/RQ2 và các tập con benchmark RQ3 đều đọc/ghi trên **ZSTD Parquet snapshot** đã kiểm chứng checksum để tách bạch chi phí tính toán khỏi chi phí mạng S3/REST cục bộ.
+Không. T10 đã nghiệm thu **8 bảng Silver telemetry trên mẫu 10 phút** qua Iceberg REST Catalog và MinIO. Các bảng gồm `node`, `ms_resource`, `ms_rt_qps`, ba bảng quarantine và hai bảng tổng hợp theo phút.
+
+Theo [báo cáo chất lượng dữ liệu](../reports/data_quality/data_quality_v1.md#L93), Gold SQL và RQ3 trong lượt chạy 12 giờ đọc telemetry trực tiếp từ Bronze OSS Parquet. Dữ liệu lời gọi đến từ snapshot Silver `calls_canonical` dạng ZSTD Parquet của cả 200 phân vùng CASPER. Thời gian RQ3 đo xử lý Parquet cục bộ.
 
 ### Câu 2: Làm thế nào nhóm đảm bảo đặc trưng đồ thị ở RQ2 không bị rò rỉ thông tin tương lai (data leakage) từ đồ thị toàn cửa sổ 12 giờ của RQ1?
 
@@ -159,14 +162,27 @@ Get-NetTCPConnection -LocalPort 8501 -State Listen -ErrorAction SilentlyContinue
 - **Trả lời trực diện:** `P95` ở `T39` được tính trực tiếp từ phân phối độ trễ lời gọi `callee_rt_ms` của giao thức `rpc` trong bảng `calls_canonical` trên từng phút của nhóm `68` super-services, tuyệt đối không lấy phân vị trên các giá trị trung bình container–phút của bảng `MSRTQps`.
 - **Chi tiết kỹ thuật:** Để tránh sai số lấy mẫu phân vị đuôi khi số lời gọi/phút quá ít, nhóm chỉ xét các super-services thỏa ngưỡng mật độ lời gọi trên tập Train (thực tế đạt trung bình `175,34` lời gọi/dịch vụ-phút, nửa độ rộng khoảng tin cậy nhị thức ở mức P95 chỉ `0,0323`). Ngưỡng cảnh báo được cố định tại phân vị `0,90` của độ trễ P95 trên tập Train và đặt tên tường minh là `hypothetical_slo_threshold` (ngưỡng vượt độ trễ / SLO giả định) nhằm tách biệt rõ với SLA thương mại nội bộ không công bố của Alibaba.
 
-### Câu 8: Vì sao cột `spill_mb` trong bảng RQ3 ghi `NA` và một số ô ở mức `25%–100%` ghi nhận `oom`, `oom_or_failed` hoặc `timeout`?
+### Câu 8: Vì sao Pandas có 7 ô `oom` và `spill_mb` là `NA`?
 
-- **Trả lời trực diện:** Mọi giá trị `NA`, `oom`, `oom_or_failed` và `timeout` đều được giữ nguyên trung thực từ bộ đo tự động thay vì nội suy hay gán `0`.
-- **Chi tiết kỹ thuật:** Trên máy thực nghiệm đơn (`15,39 GiB` RAM khả dụng trong môi trường container Linux), mỗi lượt đo chạy trong `subprocess` độc lập có giới hạn thời gian và bộ nhớ xác định để một tác vụ tràn RAM không làm sập toàn bộ pipeline. `Pandas 2.3.3` buộc phải nạp toàn bộ bảng vào bộ nhớ nên vượt ngưỡng bảo vệ `1,15x` trần `5 GB` (`~5,9 GB Peak RSS`) ngay từ mức `10%`. Với `spill_mb`, khi công cụ không phơi bày bộ đếm byte tràn đĩa tin cậy ở cấp truy vấn hoặc lượt chạy dừng sớm do `oom`/`timeout`, hệ thống ghi `NA` đúng quy ước đo lường thực chứng của đồ án.
+Mỗi cấu hình chạy trong tiến trình con riêng. Runner lấy mẫu RSS của cây tiến trình mỗi 25 ms. Với Pandas, ngưỡng dừng là 1.15 × 6 × 1024 ≈ 7,066 MB. Cả ba workload chạy được ở 10%. Tổng hợp metrics và join vượt ngưỡng ở 25%, 50% và 100%, còn tổng hợp cạnh chỉ vượt ở 100%.
+
+Runner kiểm tra dung lượng tạm mỗi 25 ms ở 39 ô baseline (`9552a87`) và mỗi 500 ms ở 12 ô Spark recovery có metadata ghi nhận trong `rq3_summary.json` (riêng ô DuckDB join 1 lõi giữ từ checkpoint không kèm trường phiên bản runner trong JSON công bố). Với Spark và DuckDB chạy thành công, `spill_mb` là đỉnh quan sát được. Chu kỳ 500 ms có thể bỏ sót đỉnh ngắn. Pandas ghi `NA` kể cả khi thành công. Giá trị này có nghĩa là thiếu phép đo, khác với số đo `0.00` MB.
+
+### Câu 9: Vì sao cùng 100% dữ liệu và 4 lõi lại có hai thời gian join?
+
+Hai lần đo ở 4 lõi có thể khác trạng thái cache và tải I/O. Spark trả về cùng 841996 dòng nhưng trung vị là 1014.9528 s ở `size_scaling` và 786.6484 s ở `core_scaling`. DuckDB lần lượt ghi nhận 516.3560 s và 666.6477 s. Chỉ tính speedup trong `core_scaling` bằng cách chia thời gian trung vị 1 lõi cho thời gian trung vị tại số lõi đang xét, cùng engine và workload. Các ô cùng mode có thể thuộc nhiều phiên. Riêng DuckDB join, nhóm chạy bù ô 1 lõi rồi tính lại speedup cho các ô 2, 4 và 8 lõi đã giữ từ baseline.
+
+Trong `rq3_summary.json`, trường `spark_input_storage` được ghi trực tiếp cho 6 ô Spark telemetry 100%: cả 5 ô Spark join 100% (1 ô quét kích thước và 4 ô quét lõi) đặt đầu vào và shuffle trên `container_linux_filesystem` do giới hạn cấp phát trang `order:4` của WSL2 9p, còn ô Spark `aggregate_metrics` 100% ghi nhận `host_bind_mount_drvfs`. Các ô telemetry khác không xuất trường `spark_input_storage` trong JSON và đọc qua đường dẫn bind mount mặc định theo cấu hình container. Khác biệt này cần lưu ý khi so sánh giữa các engine. Riêng hai ô Spark join 4 lõi trên dùng cùng backend.
+
+### Câu 10: Vì sao Spark join 100% chậm hơn khi tăng từ 4 lên 8 lõi?
+
+Trong `core_scaling`, thời gian trung vị tăng từ **786.65 s lên 834.75 s**, spill tăng từ 1138.17 lên 2159.32 MB và Peak RSS tăng từ 4984.23 lên 5765.80 MB. Speedup giảm từ 2.541× xuống 2.395×.
+
+Các số đo phù hợp với hiện tượng bão hòa bộ nhớ. Dưới trần 6 GB, nhiều luồng thực thi đồng thời hơn có thể làm giảm phần bộ nhớ khả dụng cho mỗi luồng, tăng spill và chi phí I/O. Đây là cách giải thích phù hợp với số liệu, chưa có phép đo tách riêng tác động của từng yếu tố.
 
 ---
 
 ## 4. Phương án Dự phòng Kỹ thuật trong Phòng Bảo vệ
 
 1. **Xung đột cổng mạng cục bộ:** Chạy lại lệnh khởi động với `--server.port 8502` và mở `http://127.0.0.1:8502`.
-2. **Máy chiếu phòng bảo vệ không cho mở trình duyệt cục bộ:** Toàn bộ `18` bảng số liệu (`reports/tables/*.csv`, `*.tex`) và `12` biểu đồ (`reports/figures/*.png`) hiển thị trên 4 tab của Streamlit đã được nhúng đồng bộ vào báo cáo `docs/main.pdf` và bộ slide `docs/slides_ie212_final.pdf` / `docs/slides_ie212_final.pptx`; có thể chuyển ngay sang slide tương ứng mà không lệch bất kỳ con số nào.
+2. **Máy chiếu phòng bảo vệ không cho mở trình duyệt cục bộ:** Mở trực tiếp các bảng CSV trong `reports/tables/` và biểu đồ PNG trong `reports/figures/`.
