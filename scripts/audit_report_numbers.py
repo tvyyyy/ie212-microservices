@@ -89,6 +89,8 @@ def normalize_doc(filename: str, source: str) -> str:
     else:
         body = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", body)
     body = body.replace(r"\_", "_").replace(r"\%", "%")
+    # Preserve TeX argument boundaries for the label scan, including block titles.
+    label_text = re.sub(r"[{}$~]", " ", body)
     body = re.sub(r"\\(?:,|;|quad|qquad| )", " ", body)
     body = re.sub(r"\\(?:textbf|texttt|mathrm|text|emph|textit)\{", "", body)
     body = re.sub(r"[{}$]", "", body).replace("~", " ")
@@ -102,14 +104,54 @@ def normalize_doc(filename: str, source: str) -> str:
                 "6 GiB", "7066", "1.15", "52/52", "12/12 trường hợp",
                 "45 cấu hình thành công", "7 cấu hình hết bộ nhớ")
         return body
-    require(filename, body, "375 passed / 5 skipped", "T10", "10 phút",
-            "8 bảng", "Iceberg REST", "Bronze OSS Parquet", "calls_canonical",
-            "200 phân vùng CASPER", "Val-P95", "container_linux_filesystem",
-            "host_bind_mount_drvfs", "6 GB", "25 ms", "500 ms", "14400",
-            "7066", "1.15", "52/52", "12/12 PASS", "45 ok", "7 oom")
-    check(body.count("375 passed / 5 skipped") == 2, f"{filename}: test totals")
-    check(re.search(r"4 kiểm thử PySpark.*17.*1 kiểm thử.*POSIX", body),
-          f"{filename}: skipped test reasons")
+    frames = body.split(r"\beginframe")
+    check(len(frames) == 18 and body.count(r"\endframe") == 17, "slides: expected 17 frames")
+    require("slide 3", frames[3], "mẫu 10 phút", "8 bảng Silver", "Iceberg REST",
+            "Bronze OSS Parquet", "tập lời gọi chính tắc", "tập bản ghi mơ hồ",
+            "bảng kiểm định trace", "200 phân vùng CASPER")
+    require("slide 4", frames[4], "cờ nghi vấn chỉ số HTTP", "tải container đồng trú",
+            "Không trừ tổng CPU container khỏi CPU máy chủ")
+    require("slide 6", frames[6], "HTTP chiếm 100% ở độ sâu 1",
+            r"Hình 8b của Luo chỉ xét độ sâu \ge 2")
+    require("slide 11", frames[11], "Ngưỡng đột biến P95 (Val) theo dịch vụ",
+            r"vùng đột biến (\ge P95 trên Val theo dịch vụ)")
+    require("slide 15", frames[15], "Dashboard Streamlit 4 tab offline",
+            "Kiểm tra chống rò rỉ dữ liệu", "Kiểm tra đồng nhất khóa dự báo",
+            "Kiểm toán toàn bộ hiện vật")
+    internal = re.compile(
+        r"\bT(?:06|10|14|16|36|39|45[abc])\b|375 passed|5 skipped|4 kiểm thử PySpark|POSIX|"
+        r"run_id|providerRPC_MCR|full_12h_production|data_quality_v1|bronze_manifest|source_row_offset|--upload-s3|"
+        r"calls_(?:canonical|ambiguous)|trace_validation|http_metric_suspect|coloc_other_|"
+        r"Val-P95|hypothetical_slo_threshold|callee_rt_ms|container_linux_filesystem|host_bind_mount_drvfs|"
+        r"\b(?:25|500)\s*ms\b|14400|39 cấu hình gốc|12 cấu hình Spark|Issue\s*\\?#(?:119|120)|"
+        r"full_graph|stateless_only|DistributeSinks|mean_mcr|mean_rt_ms|node_cpu|container_cpu|"
+        r"expm1|log1p|traceid|rpctype|service_id_code|rt_(?:lag|roll)_|train_service_|window_progress|"
+        r"\.(?:parquet|md|json)\b|\b(?:ok|oom)\b", re.I)
+    visible = "\n".join(frame.replace("OK 45, OOM 7", "", 1) if i == 15 else frame
+                        for i, frame in enumerate(label_text.split(r"\begin frame ")))
+    for match in internal.finditer(visible):
+        errors.append(f"slides: internal label {match[0]}")
+    # These immutable PNGs have implementation labels in their top margin and,
+    # for feature importance, on the left axis. Verify the actual clipping options.
+    for page, stem, left in ((5, "luo_fig3a_callgraph_size_burr_fit", "0"),
+                             (5, "luo_fig3b_callgraph_depth_cdf", "0"),
+                             (7, "luo_fig4_degree_4curves", "0"),
+                             (11, "rq2_feature_importance_top15", "87.84bp")):
+        suffix = f"trim={left} 0 0 19bp,clip]../reports/figures/{stem}.png"
+        check(frames[page].count(suffix) == 1 and body.count(stem + ".png") == 1,
+              f"slide {page}: check clipping of {stem}")
+    check(r"\put(288,100){\color{white}\rule{12\unitlength}{520\unitlength}}" in source,
+          "slide 11: feature axis mask")
+    expected_slide11_labels = [
+        "Độ trễ trung bình", "Trung bình 5 phút", "Mã dịch vụ", "Cực đại 5 phút",
+        "Trung bình 30 phút", "Trung vị dịch vụ (Train)", "Độ trễ trước 1 phút",
+        "Trung bình 15 phút", "Độ lệch chuẩn 15 phút", "Độ lệch chuẩn 5 phút",
+        "Độ trễ trước 2 phút", "Cực đại 15 phút", "Độ trễ trước 5 phút",
+        "Độ lệch chuẩn 30 phút", "Vị trí trong cửa sổ",
+    ]
+    actual_slide11_labels = re.findall(r"\\makebox\(0,0\)\[r\]\{([^}]+)\}", source)
+    check(actual_slide11_labels == expected_slide11_labels,
+          f"slide 11: feature labels order/text mismatch: {actual_slide11_labels}")
     return body
 
 
@@ -155,8 +197,8 @@ def check_printed_results(doc, slide, fit, metrics):
     label = "slides" if slide else "main"
     table = [line.strip().rstrip("\\ ").split(" & ") for line in doc.splitlines() if " & " in line]
 
-    def find(pattern, count):
-        matches = [cells for cells in table if len(cells) == count and re.search(pattern, cells[0])]
+    def find(pattern, count, source=table):
+        matches = [cells for cells in source if len(cells) == count and re.search(pattern, cells[0])]
         check(len(matches) == 1, f"{label}: expected one row for {pattern}")
         return matches[0] if len(matches) == 1 else [""] * count
 
@@ -173,14 +215,37 @@ def check_printed_results(doc, slide, fit, metrics):
             ("n_params", 0), ("log_likelihood", 1 if slide else 2),
             ("aic", 1 if slide else 2), ("discrete_ks", 4))})
 
-    if not slide:
-        for r in rows("rq1_centrality_tier_telemetry"):
-            pct = r["tier"].split("_")[1].removesuffix("pct")
-            cells = find("^Nhóm " + pct + "%", 8)
-            compare(r["tier"], cells[1:7] + cells[7].split(" / "), {
-                f: formatted(r, f, n) for f, n in (("service_count", 0), ("median_pagerank", 6),
-                ("mean_mcr", 2), ("median_mcr", 2), ("mean_rt_ms", 3), ("median_rt_ms", 3),
-                ("mean_cpu", 4), ("mean_mem", 4))})
+    params = dict(item.split("=") for item in fit["burr12"]["params"].split("; "))
+    c, k, scale = (params[key] for key in ("c", "k", "lambda"))
+    burr = find("Burr Type XII", 6)
+    expected_params = (rf"c={c}, k={k}, \lambda={scale}" if slide
+                       else rf"c={c}, \lambda={scale}, k={k}")
+    check(burr[5].partition(" (Luo:")[0] == expected_params, f"{label}: Burr XII parameters")
+    tier_table = table
+    if slide:
+        frames = doc.split(r"\beginframe")
+        require("slide 5", frames[5], expected_params)
+        require("slide 6", frames[6], rf"Burr XII (c, \lambda, k) & "
+                f"{float(c):.2f}, {float(scale):.2f}, {float(k):.2f} &")
+        frame = frames[8]
+        tier_table = [line.strip().rstrip("\\ ").split(" & ") for line in frame.splitlines() if " & " in line]
+    else:
+        require("main Burr", doc, rf"Tham số Burr XII (c, \lambda, k) & {c}; {scale}; {k} &")
+    for r in rows("rq1_centrality_tier_telemetry"):
+        tier, pct, _ = r["tier"].split("_")
+        pct = pct.replace("pct", "%")
+        cells = find(tier.title() + " " + pct + " PageRank" if slide else "^Nhóm " + pct, 8, tier_table)
+        expected = {f: formatted(r, f, n) for f, n in (
+            ("service_count", 0), ("median_pagerank", 6), ("mean_mcr", 2), ("median_mcr", 2),
+            ("mean_rt_ms", 2 if slide else 3), ("median_rt_ms", 2 if slide and tier != "middle" else 3),
+            ("mean_cpu", 4), ("mean_mem", 4))}
+        if slide:
+            for field in ("mean_rt_ms", "median_rt_ms"):
+                expected[field] += " ms"
+        values = cells[1:7] + cells[7].split(" / ")
+        check(len(values) == len(expected), f"{label}: {tier} column count")
+        if len(values) == len(expected):
+            compare(r["tier"], values, expected)
 
     for (model, level), r in metrics.items():
         if slide and model in {"ridge", "moving_average_30m"}:
@@ -205,12 +270,23 @@ def check_printed_results(doc, slide, fit, metrics):
         digits = (4, 2, 2, 4, 4) if slide else (4, 2, 2, 2, 2) if model == "ridge" else (4, 4, 4, 4, 2)
         compare(f"{model} {level}", cells[-5:], {f: formatted(r, f, n) for f, n in zip(fields, digits)})
 
+    paired_table = table
+    if slide:
+        paired_table = [line.strip().rstrip("\\ ").split(" & ") for line in frames[10].splitlines()
+                        if " & " in line]
     for r in rows("rq2_ablation_tests"):
         pair = r["base_set"], r["extended_set"]
         if r["model_name"] != "lightgbm" or (slide and pair in {("A", "C"), ("A", "B")}):
             continue
         pattern = pair[0] + r" \\(?:to|rightarrow) " + pair[1] + r"\b"
-        cells = find(pattern, 5 if slide else 7)
+        cells = find(pattern, 5 if slide else 7, paired_table)
+        n = r["n_paired_services"]
+        if slide:
+            require("slide 10", frames[10], f"Cặp Kiểm định (N={n}) &")
+        else:
+            require("main Wilcoxon", doc, f"Wilcoxon--Holm theo dịch vụ (N_svc = {n})")
+        check(cells[4 if slide else 5] == f"{float(r['rank_biserial']):+.4f}",
+              f"{label} {pair} rank-biserial")
         delta, low, high = (f"{float(r[f]):+.4f}" for f in
                             ("pooled_delta_mae", "boot_ci95_low", "boot_ci95_high"))
         check(cells[1].removesuffix(" ms") == delta, f"{label} {pair} signed delta MAE")
@@ -278,9 +354,42 @@ def forecasts(main, slides):
     edges = sum(int(r["in_degree"]) for r in rows("rq1_service_centrality"))
     split = read(DOCS / "split_cohort.md").replace(",", "")
     cohort, services = re.search(r"C \(Common Cohort\) \| (\d+) \| (\d+)", split).groups()
+    train, val, test = re.search(
+        r"Common Cohort contains (\d+) train (\d+) validation and (\d+) test rows", split).groups()
+    split_counts = {"train": train, "validation": val, "test": test}
+    total, train_min, warmup, val_min, test_min = re.search(
+        r"records (\d+) unique target minutes\. Train includes (\d+) minutes "
+        r"\((\d+) warm-up\) followed by (\d+) validation and (\d+) test minutes", split).groups()
+    frames = slides.split(r"\beginframe")
+    require("slide 9", frames[9], f"Phân chia {total} phút", f"({train_min}/{val_min}/{test_min} phút)",
+            f"Train {train_min}p (gồm {warmup}p warm-up đồ thị) | Val {val_min}p | Test {test_min}p",
+            f"{cohort} mẫu đồng nhất trên {services} dịch vụ ({train} Train / {val} Val / {test} Test)",
+            "Sáu phép kiểm tra ghi nhận 0 vi phạm về tính toàn vẹn dữ liệu, thứ tự thời gian "
+            "và cách ly giai đoạn khởi động.",
+            r"Dùng Val để chọn siêu tham số (30 cấu hình LightGBM, \alpha của Ridge) và ngưỡng P95 theo dịch vụ.")
+    convergence = {r["variant"]: r for r in rows("rq1_sensitivity")
+                   if r["dimension"] == "partition_convergence"}
+    lo, hi = (convergence[f"partitions_{pct}pct"] for pct in (25, 100))
+    depths = [f"{float(r['secondary_metric'].removeprefix('depth_mean=')):.3f}" for r in (lo, hi)]
+    require("slide 7 convergence", frames[7], r"Hội tụ 25% \rightarrow 100% CASPER & "
+            rf"{lo['count_secondary']} \rightarrow {hi['count_secondary']} phân vùng & "
+            rf"Size: {formatted(lo, 'mean_metric', 2)}\rightarrow {formatted(hi, 'mean_metric', 2)} & "
+            rf"Depth hội tụ: {depths[0]} \rightarrow {depths[1]}")
+    for r in rows("rq1_sensitivity"):
+        if r["dimension"] == "topology":
+            variant = "toàn phần" if r["variant"] == "full_graph" else "phi trạng thái"
+            require("slide 7", frames[7], f"Topology: đồ thị {variant} & {r['count_primary']} MS & "
+                    f"{r['count_secondary']} cạnh" + (" theo giao thức" if variant == "toàn phần" else "")
+                    + f" & Mean deg {formatted(r, 'mean_metric', 2)}")
     quality = read(ROOT / "reports/data_quality/data_quality_v1.md")
     calls = re.search(r"Canonical Calls \| (\d+)", quality)[1]
     metrics = {(r["model_name"], r["feature_set"]): r for r in rows("rq2_metrics_summary")}
+    configs = len(metrics)
+    predictions = int(test) * configs
+    require("main prediction keys", main, rf"{predictions} = {configs} \times {test} dự báo")
+    require("slide 9 keys", frames[9], rf"{predictions} dự đoán Test = {test} \times {configs} khớp chỉ mục")
+    require("slide 15 keys", frames[15], rf"{configs} cấu hình dùng chung {test} khóa Test "
+            rf"({test} \times {configs} dự đoán)", "Các dự đoán đều hữu hạn và không âm")
     _verify_embedded_rq1_rq2_tex(fit, metrics)
     a, c = metrics["lightgbm", "A"], metrics["lightgbm", "C"]
     check(a["test_rows"] + " test rows" in split, "split vs RQ2")
@@ -336,11 +445,6 @@ def forecasts(main, slides):
                   f"main conclusion: LightGBM A Pooled MAE must equal {a_mae}")
             check(re.search(rf"Pooled\\?\s*RMSE[^\n]{{0,60}}{re.escape(c_rmse)}\s*ms", main_concl) is not None,
                   f"main conclusion: LightGBM C Pooled RMSE must equal {c_rmse}")
-            split_counts = {
-                "train": re.search(r"Train[^0-9]*?(\d+) train rows", split)[1] if re.search(r"(\d+) train rows", split) else "378492",
-                "validation": re.search(r"(\d+) validation rows", split)[1] if re.search(r"(\d+) validation rows", split) else "125296",
-                "test": a["test_rows"],
-            }
             check_result_prose(doc, rq2_sec, fit["burr12"], corr, topology, split_counts)
             # Verify signed pooled_delta_mae and holm_p in main RQ2 section
             for r in rows("rq2_ablation_tests"):
@@ -370,13 +474,37 @@ def forecasts(main, slides):
                     slide17_part = doc.split(r"\beginframe")[-1]
                     check(re.search(rf"B_dynamic\\rightarrow C giảm {abs(val):.4f} ms", slide17_part) is not None,
                           f"slides conclusion: B_dynamic->C delta expected giảm {abs(val):.4f} ms")
+            incoming = corr["in_degree", "mean_mcr"]
+            kcore = corr["kcore", "mean_mcr"]
+            outgoing = corr["out_degree", "mean_rt_ms"]
+            bound = max(float(row["p_holm"]) for row in (incoming, kcore))
+            mantissa, exponent = f"{bound:.1e}".split("e")
+            require("slide 8 correlations", frames[8],
+                    rf"In-Degree / K-core và lưu lượng trung bình: \rho = +{formatted(incoming, 'spearman_rho', 4)}"
+                    rf" / +{formatted(kcore, 'spearman_rho', 4)} (p_holm \le {mantissa}\times 10^{int(exponent)})",
+                    rf"Out-Degree \rho = +{formatted(outgoing, 'spearman_rho', 4)}")
             pr_mcr = corr["pagerank", "mean_mcr"]
+            require("slide 8 sample", frames[8], f"n={pr_mcr['n_matched']}")
             pr_mcr_m, pr_mcr_e = f"{float(pr_mcr['p_holm']):.2e}".split("e")
-            check(re.search(rf"PageRank vs mean_mcr: \\rho = \+{formatted(pr_mcr, 'spearman_rho', 4)} \(p_holm = {re.escape(pr_mcr_m)}\\times 10\^{int(pr_mcr_e)}", doc) is not None,
-                  "slides centrality: PageRank vs mean_mcr rho & p_holm")
+            require("slide 8 PageRank", frames[8],
+                    rf"PageRank và lưu lượng trung bình: \rho = +{formatted(pr_mcr, 'spearman_rho', 4)} "
+                    rf"(p_holm = {pr_mcr_m}\times 10^{int(pr_mcr_e)}, n={pr_mcr['n_matched']})")
             pr_rt = corr["pagerank", "mean_rt_ms"]
-            check(re.search(rf"PageRank vs mean_rt_ms: \\rho = {re.escape(formatted(pr_rt, 'spearman_rho', 4))} \(p_holm = {re.escape(formatted(pr_rt, 'p_holm', 4))}\)", doc) is not None,
-                  "slides centrality: PageRank vs mean_rt_ms rho & p_holm")
+            check(re.search(rf"PageRank và độ trễ trung bình: \\rho = {re.escape(formatted(pr_rt, 'spearman_rho', 4))} \(p_holm = {re.escape(formatted(pr_rt, 'p_holm', 4))}\)", frames[8]) is not None,
+                  "slides centrality: PageRank và độ trễ trung bình rho & p_holm")
+            luo_fig8b = next(r["ie212_observed"] for r in rows("luo_2021_comparison") if "Fig. 8b" in r["metric"])
+            mc_pct = re.search(r"IP\(S2M\)=([\d.]+%)", luo_fig8b)[1]
+            require("slide 6 MC share", frames[6], f"IP(S2M) = {mc_pct}", f"Memcached ({mc_pct})")
+            sc_row = next(r for r in rows("rq1_sensitivity") if r["variant"] == "structurally_complete")
+            all_row = next(r for r in rows("rq1_sensitivity") if r["variant"] == "all_traces")
+            require("slide 7 trace size", frames[7],
+                    f"Size: {formatted(all_row, 'mean_metric', 2)} / {formatted(sc_row, 'mean_metric', 2)}")
+            macro_n = str(sum(1 for r in rows("rq2_test_errors_by_service")
+                              if r["model_name"] == "lightgbm" and r["feature_set"] == "A" and r["eligible_for_macro"] == "True"))
+            require("slide 10 macro services", frames[10], f"N={macro_n} dịch vụ")
+            pers = metrics["persistence", "baseline"]
+            require("slide 11 spike MAE", frames[11],
+                    f"Persistence là {formatted(pers, 'spike_mae', 2)} ms, thấp hơn LightGBM A ({formatted(a, 'spike_mae', 2)} ms)")
         # A second occurrence outside the detailed tables must agree too.
         overview = doc.split(r"\sectionGiới thiệu")[0] if label == "main" else doc.split(r"\beginframe")[-1]
         require(label + " overview", overview, a_mae, c_rmse, burr_ks,
@@ -413,18 +541,19 @@ def extension(main, slides, artifacts_root: Path | None = None):
     check(ext.get("rpctype_filter") == "rpc", "T39 rpctype_filter expected 'rpc'")
     check(ext.get("observation_side_used") == "callee_rt_ms", "T39 observation_side_used expected 'callee_rt_ms'")
     report = main.partition("Ở nhánh mở rộng dự báo phân vị P95")[2].partition(r"\subsectionRQ3:")[0]
-    frame = slides.split(r"\beginalertblockMở rộng T39")[1].split(r"\endalertblock")[0]
+    frames = slides.split(r"\beginframe")
+    frame = frames[11].partition(r"\beginalertblockMở rộng dự báo P95")[2].partition(r"\endalertblock")[0]
     for label, body in (("main", report), ("slides", frame)):
-        if label == "main":
-            require(label + " P95", body, "ngưỡng vượt độ trễ giả định",
-                    "thời lượng lời gọi RPC phía nhận", "P95")
-        else:
-            require(label + " T39", body, "hypothetical_slo_threshold", "callee_rt_ms", "P95")
+        require(label + " P95", body, "ngưỡng vượt độ trễ giả định",
+                "thời lượng lời gọi RPC phía nhận", "P95")
         check(re.search(r"không đại diện cho cam kết SLA vận hành của Alibaba", body) is not None if label == "main" else re.search(r"không (?:phải|gọi là) SLA (?:của )?Alibaba", body) is not None,
               label + " T39 SLA boundary")
     q_pct = int(round(float(ext["alert_quantile"]) * 100))
     check(re.search(rf"phân vị {q_pct}% (?:của tập )?Train", report, re.I) is not None, f"main T39 Train P{q_pct}")
     check(re.search(rf"Train P{q_pct}", frame) is not None, f"slides T39 Train P{q_pct}")
+    require("slide 9 threshold", frames[9], f"tham số chuẩn hóa và P{q_pct} trên Train theo dịch vụ.")
+    require("main thresholds", main, f"phân vị {q_pct}% tập train riêng cho từng dịch vụ",
+            f"phân vị {q_pct}% Train theo từng dịch vụ", "P95 trên tập validation theo dịch vụ")
     thresholds = re.findall(r"phân vị (\d+)% (?:tập |của tập )?train\b", main, re.I)
     check(len(thresholds) >= 2 and all(int(p) == q_pct for p in thresholds),
           f"main: methods and results must use Train P{q_pct}, got {thresholds}")
@@ -442,10 +571,15 @@ def extension(main, slides, artifacts_root: Path | None = None):
         "pr_auc": (f"{float(ext['alert_pr_auc']):.4f}", r"PR-AUC = ([\d.]+)", r"PR-AUC = ([\d.]+)"),
         "precision": (f"{float(ext['alert_precision']):.4f}", r"Precision = ([\d.]+)", None),
         "recall": (f"{float(ext['alert_recall']):.4f}", r"Recall = ([\d.]+)", None),
-        "f1": (f"{float(ext['alert_f1']):.4f}", r"F1 = (\d+\.\d+)", r"F1 ([\d.]+)"),
-        "pos_rate": (f"{float(ext['alert_positive_rate'])*100:.2f}", r"(?:kiểm thử|dương thực tế)[^\d]{0,12}([\d.]+)%", r"dương ([\d.]+)%"),
-        "alert_rate": (f"{float(ext['alert_rate'])*100:.2f}", r"(?:ở mức|phát cảnh báo)[^\d]{0,12}([\d.]+)%", r"Alert Rate ([\d.]+)%"),
+        "f1": (f"{float(ext['alert_f1']):.4f}", r"F1 = (\d+\.\d+)", r"F1 (\d+\.\d+)"),
+        "pos_rate": (f"{float(ext['alert_positive_rate'])*100:.2f}", r"(?:kiểm thử|dương thực tế)[^\d]{0,12}([\d.]+)%", r"dương thực tế ([\d.]+)%"),
+        "alert_rate": (f"{float(ext['alert_rate'])*100:.2f}", r"(?:ở mức|phát cảnh báo)[^\d]{0,12}([\d.]+)%", r"Tỷ lệ phát cảnh báo ([\d.]+)%"),
     }
+    for number in (11, 16):
+        require(f"slide {number}", frames[number], f"{expected_t39['super_services'][0]} super-services",
+                f"ngưỡng vượt độ trễ giả định (Train P{q_pct} theo dịch vụ), không phải SLA của Alibaba.",
+                f"PR-AUC = {expected_t39['pr_auc'][0]} theo Average Precision, "
+                f"thấp hơn tỷ lệ dương thực tế {expected_t39['pos_rate'][0]}%")
     for name, (exp_val, main_pat, slide_pat) in expected_t39.items():
         m_hit = re.search(main_pat, report)
         check(m_hit is not None and m_hit[1] == exp_val,
@@ -471,11 +605,17 @@ def benchmarks(main, slides, main_src, artifacts_root: Path | None = None):
     summary = list(rows("rq3_benchmark_summary"))
     art = artifacts_root or resolve_artifacts_root()
     eq_json = (art / "benchmarks/rq3_equivalence_check.json") if art else None
-    if eq_json and eq_json.is_file():
+    if not (eq_json and eq_json.is_file()):
+        errors.append("RQ3 rq3_equivalence_check.json missing")
+    else:
         eq_data = json.loads(eq_json.read_text(encoding="utf-8-sig"))
+        expected_eq_keys = {(w, f) for w in WORK.values() for f in (0.1, 0.25, 0.5, 1.0)}
+        actual_eq_keys = [(c.get("workload"), round(float(c.get("fraction", -1)), 2)) for c in eq_data] if isinstance(eq_data, list) else []
         check(isinstance(eq_data, list) and len(eq_data) == 12 and
-              all(c.get("passed") is True and not c.get("mismatches") for c in eq_data),
-              "RQ3 rq3_equivalence_check.json: expected 12/12 passed with 0 mismatches")
+              set(actual_eq_keys) == expected_eq_keys and len(set(actual_eq_keys)) == 12 and
+              all(c.get("passed") is True and not c.get("mismatches") and len(set(c.get("engines_compared") or [])) >= 2
+                  for c in eq_data),
+              "RQ3 rq3_equivalence_check.json: expected 12 distinct (workload, fraction) passed with >=2 engines and 0 mismatches")
 
     def key(r):
         return r["mode"], r["workload"], r["engine"], r["fraction"], r["cores"]
@@ -561,6 +701,10 @@ def benchmarks(main, slides, main_src, artifacts_root: Path | None = None):
                                rel_tol=1e-6) for r in samples), f"equivalence {group}")
     # RQ3 summary and core_scaling tables are embedded directly in Vietnamese IEEE format in main.tex
     rq3_sec_body = main.split(r"\subsectionRQ3: Mở rộng")[1].split(r"\sectionThảo luận")[0]
+    frames = slides.split(r"\beginframe")
+    require("slide 2", frames[2], r"12/12 khớp về số dòng và checksum (rtol=10^-6)")
+    timing_rows = ["Tác vụ & Công cụ & Khởi tạo (s) & Thực thi (s) & RSS (MiB) & Đĩa tạm (MiB)"]
+    speedup_rows = ["Tác vụ & Công cụ & 4 lõi & 8 lõi"]
     for task, workload in WORK.items():
         for frac in ("0.1", "0.25", "0.5", "1.0"):
             pd = index["size_scaling", workload, "pandas", frac, "1"]
@@ -571,7 +715,8 @@ def benchmarks(main, slides, main_src, artifacts_root: Path | None = None):
             r = index["size_scaling", workload, engine.lower(), "1.0", "4"]
             nums = published[key(r)][0].copy()
             nums[1] = formatted(r, fields[1], 2)
-            require("slide 13", slides, " & ".join([label, *nums]), r["row_count"])
+            timing_rows.append(" & ".join([label, *nums]))
+            require("slide 12", frames[12], r["row_count"])
             nums[1] = formatted(r, fields[1], 3)
             require("main " + label, rq3_sec_body, *nums)
             require("main " + label, main, r["row_count"])
@@ -585,7 +730,7 @@ def benchmarks(main, slides, main_src, artifacts_root: Path | None = None):
             for cell in core:
                 ratio = float(core[0][fields[1]]) / float(cell[fields[1]])
                 check(abs(float(cell["speedup"]) - ratio) <= .00051, label + " speedup")
-            require("slide 14", slides, " & ".join([label, core[2]["speedup"], core[3]["speedup"]]))
+            speedup_rows.append(" & ".join([label, core[2]["speedup"], core[3]["speedup"]]))
             require(label, main, core[3]["speedup"], formatted(core[0], fields[1], 3))
             require(label + " abstract", main.split(r"\sectionGiới thiệu")[0], core[3]["speedup"], short)
             require(label + " conclusion", main.split(r"\sectionKết luận")[-1], short)
@@ -596,6 +741,13 @@ def benchmarks(main, slides, main_src, artifacts_root: Path | None = None):
                     for cell in core[2:]:
                         require("Spark saturation", doc, formatted(cell, fields[1], 2),
                                 formatted(cell, fields[2], 1), formatted(cell, fields[3], 1))
+    for page, expected in ((13, timing_rows), (14, speedup_rows)):
+        table = frames[page].partition(r"\toprule")[2].partition(r"\bottomrule")[0]
+        printed = [line.strip().removesuffix(r"\\").strip() for line in table.splitlines() if " & " in line]
+        check(printed[:1] == expected[:1], f"slide {page}: RQ3 column order or units")
+        for row in expected[1:]:
+            check(printed[1:].count(row) == 1, f"slide {page}: expected one row {row}")
+        check(len(printed) == len(expected), f"slide {page}: unexpected RQ3 row count")
     # Label-bound Abstract, RQ3 Join paragraph, Slide 12 frame, and Slide 17 conclusion checks
     abstract = main.split(r"\sectionGiới thiệu")[0]
     d_edge = index["size_scaling", "aggregate_edges", "duckdb", "1.0", "4"]
@@ -655,22 +807,28 @@ def benchmarks(main, slides, main_src, artifacts_root: Path | None = None):
         rf"PySpark \(t_init = {published[key(s_join)][0][0]} s, t_exec = {published[key(s_join)][0][1]} s",
         rq3_join,
     ) is not None, "main RQ3 join: DuckDB vs Spark timing order")
-    frames = slides.split(r"\beginframe")
-    slide12 = next((f for f in frames if "Hai phép đo độc lập" in f), "")
-    check(bool(slide12), "slides: locate Slide 12 frame")
+    slide12 = frames[12]
+    require("slide 12", slide12, "Hai phép đo độc lập")
     check(re.search(rf"Metrics dịch vụ--phút\s*&\s*{re.escape(d_met['row_count'])}\s*dòng", slide12) is not None,
           "slide 12: metrics row_count binding")
     check(re.search(rf"Join sau gom 30 s về 60 s\s*&\s*{re.escape(d_join['row_count'])}\s*dòng", slide12) is not None,
           "slide 12: join row_count binding")
     check(re.search(rf"Cạnh dịch vụ\s*&\s*{re.escape(d_edge['row_count'])}\s*dòng", slide12) is not None,
           "slide 12: edges row_count binding")
-    check(re.search(r"Đo RSS cây tiến trình mỗi 25 ms", slide12) is not None, "slide 12: RSS 25 ms polling")
-    slide14 = next((f for f in frames if "Tăng số lõi trên toàn bộ dữ liệu" in f), "")
-    check(bool(slide14), "slides: locate Slide 14 frame")
-    check(re.search(
-        rf"{formatted(s_join_c4, 't_exec_median_sec', 2)}[^\n]{{0,25}}{formatted(s_join_c8, 't_exec_median_sec', 2)}",
-        slide14,
-    ) is not None, "slide 14: Spark join 4c->8c timing")
+    require("slide 12", slide12, "52/52 cấu hình", "45 thành công", "7 hết bộ nhớ (Pandas)",
+            "12/12 khớp số dòng và tổng kiểm", "6 GiB (6144 MiB)", "RSS toàn cây tiến trình",
+            r"1.15\times ngân sách (\approx 7066 MiB)", "1024^2 byte")
+    require("slide 13", frames[13], "RSS (MiB) & Đĩa tạm (MiB)", "7 lượt hết bộ nhớ ở khoảng 7066 MiB")
+    check(not re.search(r"\b(?:MB|GB|spill)\b", " ".join(frames[12:15] + [frames[16]]), re.I),
+          "slides: RQ3 binary units and disk labels")
+    require("slide 14 Spark join", frames[14], "Tăng số lõi trên toàn bộ dữ liệu",
+            "Join Spark có dấu hiệu bão hòa",
+            f"Join Spark ở phép quét quy mô mất {formatted(s_join, 't_exec_median_sec', 2)} s. "
+            f"Tốc độ tăng được tính từ thời gian trong phép quét số lõi ({formatted(s_join_c4, 't_exec_median_sec', 2)} s).",
+            f"Từ {s_join_c4['cores']} lên {s_join_c8['cores']} lõi, thời gian tăng từ "
+            f"{formatted(s_join_c4, 't_exec_median_sec', 2)} lên {formatted(s_join_c8, 't_exec_median_sec', 2)} s, "
+            f"đĩa tạm từ {formatted(s_join_c4, 'spill_mb', 1)} lên {formatted(s_join_c8, 'spill_mb', 1)} MiB "
+            f"và RSS từ {formatted(s_join_c4, 'peak_rss_mb', 1)} lên {formatted(s_join_c8, 'peak_rss_mb', 1)} MiB")
     slide17 = frames[-1]
     check(re.search(
         rf"cạnh \({formatted(d_edge, 't_exec_median_sec', 2)} so với {formatted(s_edge, 't_exec_median_sec', 2)} s\) và "
@@ -679,9 +837,9 @@ def benchmarks(main, slides, main_src, artifacts_root: Path | None = None):
     ) is not None, "slide 17: edges and join DuckDB vs Spark timings")
     require("report storage", main, "5 cấu hình ghép đa bảng của Spark",
             "0 lượt quá thời gian", "0 lỗi không xác định")
-    require("slides storage", slides, "5 lượt join Spark", "39 cấu hình gốc",
-            "12 cấu hình Spark")
-    require("dashboard", slides, "19 bảng", "4 KPI", "Configurations 52", "OK 45",
+    require("slides storage", frames[16], "5 lượt join Spark toàn phần dùng hệ thống tệp cục bộ",
+            "gắn thư mục mặc định", "6 GiB")
+    require("dashboard", frames[15], "19 bảng", "4 KPI", "Configurations 52", "OK 45",
             "OOM 7", "Equivalence 12/12")
 
 
@@ -714,7 +872,7 @@ def self_test() -> int:
         ("corrupt_abstract_45_to_44", main_src.replace("gồm $45$ cấu hình thành công", "gồm $44$ cấu hình thành công", 1), slides_src, None),
         ("flip_ch5_delta_mae_sign", main_src.replace("+0{,}0497", "-0{,}0497", 1), slides_src, None),
         ("stale_5gb_tex_spacing", main_src + "\n% ok\n5\\,\\text{GB}\n", slides_src, None),
-        ("stale_50gb_decimal", main_src, slides_src.replace("ngân sách 6 GB", "ngân sách 5.0 GB", 1), None),
+        ("stale_50gb_decimal", main_src, slides_src + "\n5.0 GB\n", None),
         ("stale_590gb_trailing_zero", main_src + "\n5.90 GB\n", slides_src, None),
         ("stale_50160s_trailing_zero", main_src + "\n50.160 s\n", slides_src, None),
         ("stale_25710s_trailing_zero", main_src + "\n25.710 s\n", slides_src, None),
@@ -745,9 +903,10 @@ def self_test() -> int:
         ("slide_burr_aic_corrupt", main_src, slides_src.replace("13,015,464.7", "99,999,999.7", 1), None),
         ("slide10_delta_mae_flip_sign", main_src, slides_src.replace("+0.0497 ms", "-0.0497 ms", 1), None),
         ("slide11_train_p90_to_p95", main_src, slides_src.replace("Train P90", "Train P95", 1), None),
-        ("slide16_train_p90_to_p99", main_src, slides_src.replace("(Train P90)", "(Train P99)", 1), None),
+        ("slide16_train_p90_to_p99", main_src, "Train P99".join(slides_src.rsplit("Train P90", 1)), None),
+        ("slide16_ap_corrupt", main_src, "PR-AUC = 0.0792".join(slides_src.rsplit("PR-AUC = 0.0791", 1)), None),
+        ("slide16_global_p90", main_src, "Train P90 toàn cục".join(slides_src.rsplit("Train P90 theo dịch vụ", 1)), None),
         ("slide12_swap_metrics_join_rows", main_src, slides_src.replace("843,160", "__R__").replace("841,996", "843,160").replace("__R__", "841,996"), None),
-        ("slide12_rss_single_99ms", main_src, slides_src.replace("Đo RSS cây tiến trình mỗi 25 ms", "Đo RSS cây tiến trình mỗi 99 ms", 1), None),
         ("slide14_spark_786_corrupt", main_src, slides_src.replace("786.65", "999.99", 1), None),
         ("slide17_edges_swap", main_src, slides_src.replace("cạnh (17.22 so với 40.93 s)", "cạnh (40.93 so với 17.22 s)", 1), None),
         ("slide17_spark_join_corrupt", main_src, slides_src.replace("1,014.95 s)", "9,014.95 s)"), None),
@@ -786,12 +945,65 @@ def self_test() -> int:
         ("main_abstract_metrics_duckdb", "($463{,}98\\text{ s}$ so với", "($469{,}98\\text{ s}$ so với"),
     ):
         mutations.append((name, main_src.replace(before, after, 1), slides_src, None))
+    for token in ("full_12h_production", "calls_ambiguous", "--upload-s3", "traceid",
+                  "service_id_code", "rt_roll_mean_5m", "Issue #119", "Issue #120"):
+        mutations.append(("slide_internal_" + token, main_src,
+                          slides_src.replace("Vị trí trong cửa sổ", token.replace("_", r"\_"), 1), None))
     for name, before, after in (
+        ("slide5_title", "trim=0 0 0 19bp,clip", "trim=0 0 0 0bp,clip"),
+        ("slide11_mask", r"\put(288,100)", r"\put(288,0)"),
+        ("slide11_axis", "trim=87.84bp", "trim=0bp"),
+        ("slide7_edges", "34,864", "34,865"),
+        ("slide8_load", "42,939.34", "92,939.34"),
+        ("slide8_in_degree", "0.3794", "0.3594"),
+        ("slide8_kcore", "0.2971", "0.2972"),
+        ("slide8_out_degree", "0.1209", "0.1208"),
+        ("slide9_threshold", "P90 trên Train", "P90 trên Test"),
+        ("slide9_minutes", "Train 505p", "Train 555p"),
+        ("slide9_rows", "378,492", "378,493"),
+        ("slide9_keys", "1,730,764", "1,730,765"),
+        ("slide15_keys", "123,626 khóa Test", "123,625 khóa Test"),
+        ("slide15_configs", "14 cấu hình dùng chung", "13 cấu hình dùng chung"),
+        ("slide14_cores", "Từ 4 lên 8 lõi", "Từ 8 lên 4 lõi"),
+        ("slide14_swap", "1,138.2 lên 2,159.3 MiB và RSS từ 4,984.2 lên 5,765.8 MiB",
+                         "4,984.2 lên 5,765.8 MiB và RSS từ 1,138.2 lên 2,159.3 MiB"),
+        ("slide14_disk_unit", "2,159.3 MiB", "2,159.3 GiB"),
+        ("slide14_rss_unit", "5,765.8 MiB", "5,765.8 GiB"),
+        ("slide8_median", "12.955 ms", "12.950 ms"),
+        ("slide1_task_title", "Kiểm toán thực nghiệm", "T45a"),
+        ("slide11_run_id", "Cảnh báo.", r"Cảnh báo. run\_id"),
+        ("slide11_weight_id", "Cảnh báo.", r"Cảnh báo. providerRPC\_MCR"),
+        ("slide2_equivalence", "12/12 khớp về", "10/12 khớp về"),
+        ("slide5_burr_c", "c=3.9388", "c=8.9388"),
+        ("slide5_burr_k", "k=0.2782", "k=0.2783"),
+        ("slide5_burr_scale", r"\lambda=3.7908", r"\lambda=3.7909"),
+        ("slide7_depth", "6.797", "9.797"),
+        ("slide8_exponent_suffix", r"7.07\times 10^{-36}", r"7.07\times 10^{-360}"),
+        ("slide9_val", "Dùng Val để chọn", "Dùng Test để chọn"),
+        ("slide10_n", "N=1,187", "N=9,187"),
+        ("slide10_rank", "+0.0955", "+0.9955"),
+        ("slide11_caption", "P95 trên Val", "P95 trên Test"),
+        ("slide11_global_p90", "Train P90 theo dịch vụ", "Train P90 toàn cục"),
+        ("slide13_headers", "Khởi tạo (s) & Thực thi (s)", "Thực thi (s) & Khởi tạo (s)"),
+        ("slide14_headers", "4 lõi & 8 lõi", "8 lõi & 4 lõi"),
+        ("slide14_size_time", "mất 1,014.95 s", "mất 9,014.95 s"),
+        ("slide14_core_time", "(786.65 s)", "(986.65 s)"),
+        ("slide12_memory", "7,066$ MiB", "7,099$ MiB"),
+        ("slide12_budget", "6,144 MiB", "6,145 MiB"),
+        ("slide13_disk_unit", "Đĩa tạm (MiB)", "Đĩa tạm (MB)"),
+        ("slide11_positive_rate", "9.81\\%", "9.82\\%"),
+        ("slide11_average_precision", "Average Precision", "Precision"),
+        ("slide15_equivalence", "Equivalence 12/12", "Equivalence 11/12"),
         ("slide_delta_cell", "& $-0.0190$", "& $+0.0190$"),
         ("slide_holm_exponent", r"& $3.30\times 10^{-6}", r"& $3.30\times 10^{-7}"),
         ("slide_centrality_pholm_mcr", r"7.07\times 10^{-36}", r"7.07\times 10^{-16}"),
         ("slide_centrality_pholm_rt", "0.0378$)", "0.9378$)"),
         ("slide17_delta_mae", r"giảm $0.0497$ ms", r"giảm $0.0499$ ms"),
+        ("slide6_mc_share", "Memcached (\\textbf{61.87\\%})", "Memcached (\\textbf{60.87\\%})"),
+        ("slide7_complete_size", "Size: 11.69 / 6.71", "Size: 11.69 / 6.72"),
+        ("slide10_macro_n", "N=1,171", "N=1,172"),
+        ("slide11_lgb_spike", "LightGBM A (11.10 ms)", "LightGBM A (10.10 ms)"),
+        ("slide11_label_order", "{Độ trễ trung bình}", "{Lưu lượng trung bình}"),
     ):
         mutations.append((name, main_src, slides_src.replace(before, after, 1), None))
     failed = []
