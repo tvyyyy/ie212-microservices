@@ -20,6 +20,21 @@ The study combines descriptive graph analysis, next-minute mean RPC response-tim
 
 **Storage boundary.** T10 verified eight Silver telemetry tables through Iceberg REST on the 10-minute sample. [Full 12h Gold SQL and RQ3](reports/data_quality/data_quality_v1.md#L93) read telemetry directly from Bronze OSS Parquet and Silver `calls_canonical` ZSTD Parquet snapshots from all 200 CASPER partitions.
 
+## Final Deliverables
+
+Official course submission artifacts (`IE212.R12`, audited `0 UNMATCHED` against the 12-hour production tables and artifacts):
+
+| Deliverable | File | Summary |
+| --- | --- | --- |
+| **Final Report (Word)** | [`docs/IE212_Bao_cao_do_an.docx`](docs/IE212_Bao_cao_do_an.docx) | 51-page UIT report (7 chapters, 8 numbered equations, 29 tables, 15 figures, 20 references, Appendices A–B; audited `6,017 checks, 0 UNMATCHED`). |
+| **Final Report (PDF)** | [`docs/IE212_Bao_cao_do_an.pdf`](docs/IE212_Bao_cao_do_an.pdf) | Direct Microsoft Word COM export matching the `.docx` layout and pagination. |
+| **Defense Slides (PPTX)** | [`docs/IE212_Slide_Trinh_Bay.pptx`](docs/IE212_Slide_Trinh_Bay.pptx) | 23-slide 16:9 presentation ordered across all 7 required defense topics (`64 mutations detected, 0 UNMATCHED`). |
+| **Defense Slides (PDF)** | [`docs/IE212_Slide_Trinh_Bay.pdf`](docs/IE212_Slide_Trinh_Bay.pdf) | Direct Microsoft PowerPoint COM export of all 23 slides. |
+| **Video & Demo Script** | [`docs/IE212_Kich_ban_Thuyet_trinh_Video.md`](docs/IE212_Kich_ban_Thuyet_trinh_Video.md) | 16-minute two-speaker script (`480 + 480 s`), live 4-tab Streamlit demo cues, and 6 defense Q&A responses. |
+| **Offline Dashboard** | [`dashboard/app.py`](dashboard/app.py) | 4-tab Streamlit (`1.67.0`) explorer reading pre-computed 12-hour summaries and test predictions (`streamlit run dashboard/app.py --theme.base light`). |
+
+*(Earlier LaTeX paper/slide drafts are retained in `docs/main.{tex,pdf}` and `docs/slides_ie212_final.*` for reference.)*
+
 ## Research Questions
 
 | Question | Objective | Evidence |
