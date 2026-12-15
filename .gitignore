@@ -47,6 +47,8 @@ docs/*.fdb_latexmk
 docs/*.synctex.gz
 docs/*.xdv
 docs/*.pdf
+!docs/IE212_Bao_cao_do_an.pdf
+!docs/IE212_Slide_Trinh_Bay.pdf
 
 # External workspace context files (managed outside the repository)
 metadata.txt
