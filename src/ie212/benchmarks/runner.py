@@ -1,8 +1,9 @@
-"""Subprocess-isolated RQ3 benchmark runner with cross-platform RSS polling & equivalence verification."""
+"""Subprocess-isolated RQ3 benchmark runner with cross-platform RSS/spill polling & equivalence verification."""
 
 from __future__ import annotations
 
 from collections import deque
+from contextlib import ExitStack, suppress
 import csv
 import ctypes
 from ctypes import wintypes
@@ -11,20 +12,22 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 from typing import Any, Mapping, Sequence
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
-import numpy as np
 
-from ie212.benchmarks.worker import RESULT_PREFIX
 from ie212.benchmarks.workloads import (
+    RESULT_PREFIX,
     canonical_workload_name,
     discover_benchmark_inputs,
     materialize_nested_subsets,
@@ -179,6 +182,215 @@ def sample_process_tree_rss_mb(root_pid: int) -> float:
         return 0.0
 
 
+def sample_spill_dir_mb(spill_root: Path, engine: str) -> float:
+    """Measure current temporary disk spill (MB) under `spill_root` for DuckDB or Spark.
+
+    - `duckdb`: sums all files under `spill_root` (DuckDB writes `.tmp`/`.block` files into
+      `temp_directory` only when spilling out of its memory buffer).
+    - `spark`: sums `DiskBlockManager` external sort/aggregation spill blocks (`temp_local_*`
+      and `temp_shuffle_*`), excluding normal committed `shuffle_*.data`/`.index` files.
+    """
+    if engine not in ("duckdb", "spark"):
+        return 0.0
+    return _directory_bytes(spill_root, spark_temp_only=engine == "spark") / 1024**2
+
+
+def _directory_bytes(root: Path, *, spark_temp_only: bool = False) -> int:
+    if not root.is_dir():
+        return 0
+    total_bytes = 0
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for fname in filenames:
+                if spark_temp_only and not (
+                    fname.startswith("temp_local_") or fname.startswith("temp_shuffle_")
+                ):
+                    continue
+                try:
+                    total_bytes += int(os.stat(os.path.join(dirpath, fname)).st_size)
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return total_bytes
+
+
+def detect_storage_backend(path: Path, mounts_file: Path = Path("/proc/mounts")) -> str:
+    """Classify the deepest mount containing the spill directory."""
+    if not sys.platform.startswith("linux"):
+        return "unknown"
+    try:
+        target = path.resolve().as_posix()
+        mounts = mounts_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "unknown"
+    best = ""
+    fs = ""
+    for line in mounts.splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        mount = fields[1].replace(r"\040", " ").replace(r"\011", "\t")
+        mount = mount.replace(r"\012", "\n").replace(r"\134", "\\")
+        if len(mount) >= len(best) and (target == mount or target.startswith(mount.rstrip("/") + "/")):
+            best, fs = mount, fields[2]
+    if fs in {"ext4", "ext3", "ext2", "xfs", "btrfs", "overlay", "tmpfs"}:
+        return "container_linux_filesystem"
+    if fs in {"9p", "drvfs", "fuse", "fuseblk", "virtiofs", "cifs", "smb3"}:
+        return "host_bind_mount_drvfs"
+    return f"other:{fs}" if fs else "unknown"
+
+
+_HOTSPOT_FATAL = re.compile(
+    r"^[ \t]*(?:#[ \t]*(A fatal error has been detected\b|(?:SIGSEGV|SIGBUS)(?=\s|$))"
+    r"|#?[ \t]*(An error report file with more information is saved as:))",
+    re.MULTILINE,
+)
+
+
+def _collect_jvm_markers(text: str, hits: dict[str, str]) -> None:
+    for line in text.splitlines():
+        match = _HOTSPOT_FATAL.match(line)
+        if match:
+            hits.setdefault(match.group(1) or match.group(2), line.strip()[:220])
+        elif "hs_err_pid" in line and "-XX:ErrorFile=" not in line and "JAVA_TOOL_OPTIONS" not in line:
+            report = re.search(r"\bhs_err_pid\d+\b", line)
+            if report:
+                start = max(0, report.start() - 40)
+                hits.setdefault("hs_err_pid", line[start:start + 220].strip())
+
+
+def _extract_fatal_jvm_banner(
+    stdout: str, stderr: str, *, markers: dict[str, str] | None = None, success: bool = False
+) -> str:
+    hits = dict(markers or {})
+    _collect_jvm_markers(stdout, hits)
+    _collect_jvm_markers(stderr, hits)
+    if success and hits.keys() <= {"hs_err_pid"}:
+        return ""
+    return "\n".join(dict.fromkeys(hits.values()))
+
+
+def _start_worker(cmd, *, stack: ExitStack, **kwargs) -> subprocess.Popen:
+    if os.name == "posix":
+        return subprocess.Popen(cmd, **kwargs)
+
+    # Assign before any worker code can spawn descendants. Popen closes the thread handle.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    job = wintypes.HANDLE(kernel.CreateJobObjectW(None, None))
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    stack.callback(kernel.CloseHandle, job)
+    proc = subprocess.Popen(cmd, creationflags=0x00000004, **kwargs)  # CREATE_SUSPENDED
+    try:
+        handle = wintypes.HANDLE(int(proc._handle))
+        if not kernel.AssignProcessToJobObject(job, handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        proc._worker_job = job
+        status = ctypes.windll.ntdll.NtResumeProcess(handle)
+        if status:
+            raise OSError(f"NtResumeProcess failed: {status:#x}")
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    return proc
+
+
+def _job_pids(job) -> list[int]:
+    # JobObjectBasicProcessIdList starts with two DWORD counts, then ULONG_PTR IDs.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    capacity = 16
+    while True:
+        buffer = ctypes.create_string_buffer(8 + capacity * ctypes.sizeof(ctypes.c_size_t))
+        if kernel.QueryInformationJobObject(job, 3, buffer, len(buffer), None):
+            count = wintypes.DWORD.from_buffer(buffer, 4).value
+            return list((ctypes.c_size_t * count).from_buffer(buffer, 8))
+        if ctypes.get_last_error() != 234:  # ERROR_MORE_DATA
+            raise ctypes.WinError(ctypes.get_last_error())
+        capacity *= 2
+
+
+def _worker_tree_active(proc: subprocess.Popen) -> bool:
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    return bool(_job_pids(proc._worker_job))
+
+
+def _terminate_worker_tree(proc: subprocess.Popen) -> None:
+    if os.name == "posix":
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+            time.sleep(0.5)
+            os.killpg(proc.pid, signal.SIGKILL)
+    else:
+        import _winapi
+
+        # Job accounting can reach zero before the process handles signal exit.
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        with ExitStack() as stack:
+            handles = []
+            for pid in _job_pids(proc._worker_job):
+                try:
+                    handle = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+                except OSError as exc:
+                    if exc.winerror == 87:  # Already gone
+                        continue
+                    raise
+                stack.callback(_winapi.CloseHandle, handle)
+                handles.append(handle)
+            if not kernel.TerminateJobObject(proc._worker_job, 1):
+                raise ctypes.WinError(ctypes.get_last_error())
+            deadline = time.monotonic() + 5
+            for handle in handles:
+                remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                if _winapi.WaitForSingleObject(handle, remaining) == _winapi.WAIT_TIMEOUT:
+                    raise TimeoutError(f"Worker job {proc.pid} did not exit")
+
+
+def _parse_worker_stdout_fallback(stdout: str | None) -> dict[str, Any] | None:
+    parsed: dict[str, Any] | None = None
+    for line in (stdout or "").splitlines():
+        idx = line.find(RESULT_PREFIX)
+        if idx >= 0:
+            try:
+                loaded = json.loads(line[idx + len(RESULT_PREFIX) :])
+                if isinstance(loaded, dict):
+                    parsed = loaded
+            except json.JSONDecodeError:
+                continue
+    return parsed
+
+
+def _read_worker_log(
+    path: Path, hits: dict[str, str], *, parse_result: bool = False
+) -> tuple[str, dict[str, Any] | None]:
+    """Retain diagnostics and stdout fallback without loading the entire log."""
+    head = tail = ""
+    result = None
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            _collect_jvm_markers(line, hits)
+            if parse_result and RESULT_PREFIX in line:
+                parsed = _parse_worker_stdout_fallback(line)
+                if parsed is not None:
+                    result = parsed
+            if len(head) < 2000:
+                take = 2000 - len(head)
+                head += line[:take]
+                line = line[take:]
+            tail = (tail + line[-1000:])[-1000:]
+    if tail:
+        head += "\n" + tail
+    return head, result
+
+
 def _run_isolated_worker_cell(
     *,
     engine: str,
@@ -191,7 +403,29 @@ def _run_isolated_worker_cell(
     timeout_seconds: int,
     inputs_json_path: Path,
     mode: str,
+    stdout_log_path: Path | None = None,
+    stderr_log_path: Path | None = None,
+    max_spill_dir_gb: float | None = None,
+    stop_flag_path: Path | None = None,
 ) -> dict[str, Any]:
+    env = dict(os.environ)
+    src_path = str(Path(__file__).resolve().parents[2])
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{existing_pp}" if existing_pp else src_path
+
+    worker_tmp_base = (os.environ.get("TMPDIR") or os.environ.get("SPARK_LOCAL_DIRS") or "").strip()
+    first_worker_base = worker_tmp_base.split(",")[0].strip() if worker_tmp_base else ""
+    cell_tmp_parent = Path(first_worker_base) if first_worker_base else (inputs_json_path.parent / ".worker_tmp")
+    cell_tmp_parent.mkdir(parents=True, exist_ok=True)
+    cell_tmp_dir = Path(tempfile.mkdtemp(prefix="ie212_cell_", dir=str(cell_tmp_parent)))
+    spill_root = cell_tmp_dir / "spill"
+    spill_root.mkdir(parents=True, exist_ok=True)
+    result_json_path = cell_tmp_dir / "result.json"
+
+    env["IE212_BENCH_WORKER_TMP"] = str(cell_tmp_dir)
+    env["IE212_BENCH_SPILL_DIR"] = str(spill_root)
+    env["SPARK_LOCAL_DIRS"] = str(spill_root / "spark_local")
+
     cmd = [
         sys.executable,
         "-m",
@@ -210,66 +444,155 @@ def _run_isolated_worker_cell(
         str(warmup_runs),
         "--timed-runs",
         str(timed_runs),
+        "--result-json",
+        str(result_json_path),
     ]
-    env = dict(os.environ)
-    src_path = str(Path(__file__).resolve().parents[2])
-    existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{existing_pp}" if existing_pp else src_path
 
-    worker_tmp_base = (os.environ.get("TMPDIR") or os.environ.get("SPARK_LOCAL_DIRS") or "").strip()
-    first_worker_base = worker_tmp_base.split(",")[0].strip() if worker_tmp_base else ""
-    cell_tmp_parent = Path(first_worker_base) if first_worker_base else (inputs_json_path.parent / ".worker_tmp")
-    cell_tmp_parent.mkdir(parents=True, exist_ok=True)
-    cell_tmp_dir = Path(tempfile.mkdtemp(prefix="ie212_cell_", dir=str(cell_tmp_parent)))
-    env["IE212_BENCH_WORKER_TMP"] = str(cell_tmp_dir)
+    parsed: dict[str, Any] | None = None
+    peak_rss_mb = 0.0
+    peak_spill_mb = 0.0
+    oom_killed = False
+    timed_out = False
+    stop_reason = ""
+    stdout = ""
+    stderr = ""
+    returncode: int | None = None
 
-    try:
-        proc = subprocess.Popen(
+    stop_evt = threading.Event()
+    pollers = []
+    with ExitStack() as logs:
+        safe_to_remove = True
+
+        @logs.callback
+        def _cleanup() -> None:
+            if safe_to_remove:
+                shutil.rmtree(cell_tmp_dir, ignore_errors=True)
+        storage = detect_storage_backend(spill_root) if engine == "spark" else None
+        for path in (stdout_log_path, stderr_log_path):
+            if path is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+        peak_spill_mb = sample_spill_dir_mb(spill_root, engine)
+        proc = _start_worker(
             cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stack=logs,
+            stdout=logs.enter_context(stdout_log_path.open("wb")) if stdout_log_path else subprocess.PIPE,
+            stderr=logs.enter_context(stderr_log_path.open("wb")) if stderr_log_path else subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=os.name == "posix",
             env=env,
         )
-        peak_rss_mb = sample_process_tree_rss_mb(proc.pid)
-        rss_cap_mb = (
-            float(memory_limit_gb) * 1024.0 * 1.15
-            if engine == "pandas" and int(memory_limit_gb) >= 1
-            else None
-        )
-        oom_killed = False
-        stop_evt = threading.Event()
+        safe_to_remove = False
+        terminate_lock = threading.Lock()
+        terminated = False
+        termination_error = None
 
-        def _poll_rss() -> None:
-            nonlocal peak_rss_mb, oom_killed
-            while not stop_evt.is_set() and proc.poll() is None:
-                rss = sample_process_tree_rss_mb(proc.pid)
-                if rss > peak_rss_mb:
-                    peak_rss_mb = rss
-                if rss_cap_mb is not None and rss > rss_cap_mb:
-                    oom_killed = True
+        def _terminate_once() -> None:
+            nonlocal terminated, termination_error
+            with terminate_lock:
+                if not terminated:
+                    terminated = True
                     try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    break
-                stop_evt.wait(0.025)
+                        _terminate_worker_tree(proc)
+                    except OSError as exc:
+                        termination_error = exc
+                        if proc.poll() is None:
+                            proc.kill()
 
-        poller = threading.Thread(target=_poll_rss, daemon=True)
-        poller.start()
-
-        timed_out = False
         try:
-            stdout, stderr = proc.communicate(timeout=max(5, int(timeout_seconds)))
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            proc.kill()
-            stdout, stderr = proc.communicate()
+            peak_rss_mb = sample_process_tree_rss_mb(proc.pid)
+            rss_cap_mb = (
+                float(memory_limit_gb) * 1024.0 * 1.15
+                if engine == "pandas" and int(memory_limit_gb) >= 1
+                else None
+            )
+
+            def _poll_disk() -> None:
+                nonlocal peak_spill_mb, stop_reason
+                delay = 0.5
+                while not stop_evt.wait(delay) and proc.poll() is None:
+                    started = time.monotonic()
+                    if stop_flag_path is not None and stop_flag_path.exists():
+                        stop_reason = f"Stop flag detected: {stop_flag_path}"
+                        _terminate_once()
+                        return
+                    peak_spill_mb = max(peak_spill_mb, sample_spill_dir_mb(spill_root, engine))
+                    if max_spill_dir_gb is not None:
+                        size = _directory_bytes(cell_tmp_dir)
+                        if size > max_spill_dir_gb * 1024**3:
+                            stop_reason = f"Cell temp directory exceeded max_spill_dir_gb={max_spill_dir_gb} ({size} bytes)"
+                            _terminate_once()
+                            return
+                    delay = max(0.0, 0.5 - (time.monotonic() - started))
+
+            def _poll_rss() -> None:
+                nonlocal peak_rss_mb, oom_killed
+                while not stop_evt.is_set() and proc.poll() is None:
+                    rss = sample_process_tree_rss_mb(proc.pid)
+                    if rss > peak_rss_mb:
+                        peak_rss_mb = rss
+                    if rss_cap_mb is not None and rss > rss_cap_mb:
+                        oom_killed = True
+                        _terminate_once()
+                        break
+                    stop_evt.wait(0.025)
+
+            for target in (_poll_disk, _poll_rss):
+                poller = threading.Thread(target=target, daemon=True)
+                poller.start()
+                pollers.append(poller)
+
+            try:
+                stdout, stderr = proc.communicate(timeout=max(5, int(timeout_seconds)))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_once()
+                stdout, stderr = proc.communicate(timeout=5)
+            returncode = proc.returncode
+        except BaseException:
+            stop_evt.set()
+            _terminate_once()
+            proc.wait(timeout=5)
+            raise
         finally:
             stop_evt.set()
-            poller.join(timeout=1.0)
-    finally:
-        shutil.rmtree(cell_tmp_dir, ignore_errors=True)
+            for poller in pollers:
+                poller.join()
+            if not terminated and _worker_tree_active(proc):
+                _terminate_once()
+            if termination_error:
+                raise termination_error
+            deadline = time.monotonic() + 5
+            while _worker_tree_active(proc):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Worker tree {proc.pid} still active, retaining {cell_tmp_dir}")
+                time.sleep(0.025)
+            safe_to_remove = True
+
+        final_spill = sample_spill_dir_mb(spill_root, engine)
+        if final_spill > peak_spill_mb:
+            peak_spill_mb = final_spill
+
+        if result_json_path.is_file():
+            try:
+                raw_json = result_json_path.read_text(encoding="utf-8").strip()
+                if raw_json:
+                    loaded = json.loads(raw_json)
+                    if isinstance(loaded, dict):
+                        parsed = loaded
+            except (OSError, json.JSONDecodeError):
+                parsed = None
+
+    hits: dict[str, str] = {}
+    if stdout_log_path:
+        stdout, fallback = _read_worker_log(stdout_log_path, hits, parse_result=parsed is None)
+        if parsed is None:
+            parsed = fallback
+    elif parsed is None:
+        parsed = _parse_worker_stdout_fallback(stdout)
+    if stderr_log_path:
+        stderr, _ = _read_worker_log(stderr_log_path, hits)
 
     base = {
         "mode": mode,
@@ -281,35 +604,71 @@ def _run_isolated_worker_cell(
         "peak_rss_mb": float(peak_rss_mb),
     }
 
+    if storage is not None:
+        base["spark_shuffle_storage"] = storage
+
+    # The JVM can crash during cleanup even when the Python worker reports success.
+    banner = ""
+    if engine == "spark":
+        # Only PIPE output has intact lines here. File markers were collected before truncation.
+        banner = _extract_fatal_jvm_banner(
+            "" if stdout_log_path else stdout or "",
+            "" if stderr_log_path else stderr or "",
+            markers=hits,
+            success=returncode == 0 and (parsed or {}).get("status") == "ok",
+        )
+    status = "oom_or_failed"
     if oom_killed:
+        status = "oom"
+        stop_reason = f"Exceeded Pandas RSS budget ({peak_rss_mb:.1f} MB > {rss_cap_mb:.1f} MB)"
+    elif timed_out and not stop_reason:
+        status = "timeout"
+        stop_reason = f"Exceeded {timeout_seconds}s"
+
+    if stop_reason or banner or parsed is None or parsed.get("status") == "failed":
+        error = (parsed or {}).get("error")
+        if not error and not stop_reason:
+            error = stderr or stdout or "worker produced no structured result"
+        err_msg = "\n".join(str(part) for part in (stop_reason, banner, error) if part)
+        if len(err_msg) > 2000:
+            err_msg = err_msg[:997] + "\n...\n" + err_msg[-998:]
         return {
             **base,
-            "status": "oom",
+            "status": status,
             "spill_mb": "NA",
-            "reason": f"Exceeded Pandas RSS budget ({peak_rss_mb:.1f} MB > {rss_cap_mb:.1f} MB)",
+            "returncode": returncode,
+            "reason": err_msg,
         }
 
-    if timed_out:
-        return {**base, "status": "timeout", "spill_mb": "NA", "reason": f"Exceeded {timeout_seconds}s"}
+    spill_out: float | str = (
+        round(float(peak_spill_mb), 2)
+        if engine in ("duckdb", "spark") and parsed.get("status") == "ok"
+        else "NA"
+    )
+    return {
+        **base,
+        **parsed,
+        "spill_mb": spill_out,
+        "peak_rss_mb": float(peak_rss_mb),
+    }
 
-    parsed: dict[str, Any] | None = None
-    for line in (stdout or "").splitlines():
-        if line.startswith(RESULT_PREFIX):
-            try:
-                parsed = json.loads(line[len(RESULT_PREFIX) :])
-            except json.JSONDecodeError:
-                parsed = None
 
-    if parsed is None:
-        return {
-            **base,
-            "status": "oom_or_failed",
-            "spill_mb": "NA",
-            "returncode": proc.returncode,
-            "reason": (stderr or stdout or "worker produced no structured result")[-300:],
-        }
+def _format_spill_csv(val: Any) -> str:
+    if val is None or val == "" or str(val).upper() == "NA":
+        return "NA"
+    try:
+        return f"{float(val):.2f}"
+    except (TypeError, ValueError):
+        return str(val)
 
-    return {**base, "spill_mb": "NA", **parsed, "peak_rss_mb": float(peak_rss_mb)}
+
+def _format_spill_tex(val: Any) -> str:
+    if val is None or val == "" or str(val).upper() == "NA":
+        return _tex_escape("NA")
+    try:
+        return f"{float(val):.1f}"
+    except (TypeError, ValueError):
+        return _tex_escape(val)
 
 
 def _save_fig(fig: Figure, path: Path) -> str:
@@ -321,7 +680,50 @@ def _save_fig(fig: Figure, path: Path) -> str:
 
 
 def _tex_escape(text: Any) -> str:
-    return str(text).replace("_", r"\_").replace("%", r"\%")
+    return str(text).translate(str.maketrans({
+        **{c: "\\" + c for c in "_%&#{}$"},
+        "\\": r"\textbackslash{}", "^": r"\textasciicircum{}", "~": r"\textasciitilde{}",
+    }))
+
+
+def export_rq3_core_scaling_tex(
+    core_results: Sequence[Mapping[str, Any]], tab_root: Path, scope_note: str
+) -> Path:
+    return _export_rq3_tex(core_results, tab_root, scope_note, core=True)
+
+
+def _export_rq3_tex(
+    rows: Sequence[Mapping[str, Any]], tab_root: Path, scope_note: str, *, core: bool
+) -> Path:
+    tab_root.mkdir(parents=True, exist_ok=True)
+    path = tab_root / ("rq3_core_scaling_summary.tex" if core else "rq3_benchmark_summary.tex")
+    title = "core scaling" if core else "engine comparison"
+    header = ["Engine", "Workload", "Cores", r"$t_{\text{init}}$ (s)", r"$t_{\text{exec}}$ (s)", "Peak RSS (MB)", "Spill"]
+    if core:
+        header.append("Speedup")
+    else:
+        header.insert(2, "Fraction")
+    lines = [
+        f"% RQ3 {title} summary ({' '.join(scope_note.splitlines())})",
+        r"\begin{tabular}{llrrrrrrl}" if core else r"\begin{tabular}{llrrrrrll}",
+        r"\hline", " & ".join(header) + r" & Status \\", r"\hline",
+    ]
+    for r in rows:
+        cells = [_tex_escape(r["engine"]), _tex_escape(r["workload"])]
+        if not core:
+            cells.append(f"{float(r['fraction']):.2f}")
+        cells.append(str(int(r["cores"])))
+        for key in ("t_init_sec", "t_exec_median_sec"):
+            cells.append(f"{float(r[key]):.3f}" if r.get(key) is not None else "--")
+        cells.append(f"{float(r['peak_rss_mb']):.1f}" if r.get("peak_rss_mb") is not None else "--")
+        cells.append(_format_spill_tex(r.get("spill_mb")))
+        if core:
+            speedup = r.get("speedup_vs_min_cores")
+            cells.append(f"{float(speedup):.3f}" if speedup is not None else "--")
+        lines.append(" & ".join([*cells, _tex_escape(r["status"])]) + r" \\")
+    lines.extend([r"\hline", r"\end{tabular}", ""])
+    path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    return path
 
 
 def _render_rq3_figures(
@@ -341,7 +743,7 @@ def _render_rq3_figures(
     n_wl = max(1, len(wl_order))
 
     # 1. Latency by fraction (one subplot per workload to prevent cross-workload survivorship bias)
-    fig_lat = Figure(figsize=(max(6.5, 4.4 * n_wl), 4.2))
+    fig_lat = Figure(figsize=(max(6.5, 4.4 * n_wl), 4.6), layout="constrained")
     for idx, wl in enumerate(wl_order):
         ax = fig_lat.add_subplot(1, n_wl, idx + 1)
         wl_ok = [r for r in size_results if r["workload"] == wl and r["status"] == "ok"]
@@ -352,13 +754,29 @@ def _render_rq3_figures(
                     ((float(r["fraction"]), float(r["t_exec_median_sec"])) for r in wl_ok if r["engine"] == eng),
                     key=lambda kv: kv[0],
                 )
-                ax.plot([p[0] for p in pts], [p[1] for p in pts], marker="o", linewidth=2.0, color=colors.get(eng, "#333333"), label=eng)
-            ax.legend(loc="best", fontsize=8)
+                ax.plot(
+                    [p[0] for p in pts],
+                    [p[1] for p in pts],
+                    marker="o",
+                    linewidth=2.0,
+                    color=colors.get(eng, "#333333"),
+                    label=eng,
+                )
+            ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=3, fontsize=8)
         else:
             ax.text(0.5, 0.5, "No completed runs", ha="center", va="center", transform=ax.transAxes, fontsize=9)
         if wl_fail:
-            fail_summary = "; ".join(f"{r['engine']}@{float(r['fraction']):.2g}:{r['status']}" for r in wl_fail[:4])
-            ax.text(0.03, 0.96, f"Incomplete: {fail_summary}", transform=ax.transAxes, va="top", fontsize=7.5, color="#B71C1C")
+            failures: dict[tuple[str, str], list[str]] = {}
+            for r in wl_fail:
+                failures.setdefault((r["engine"], r["status"]), []).append(f"{float(r['fraction']):g}")
+            entries = [f"{eng} ({status}): {', '.join(fracs)}" for (eng, status), fracs in failures.items()]
+            note = "Incomplete:\n" + textwrap.fill("; ".join(entries), width=34, max_lines=4)
+            low, high = ax.get_ylim()
+            ax.set_ylim(low, high + (high - low) * (0.12 + 0.10 * note.count("\n")))
+            ax.text(
+                0.04, 0.96, note, transform=ax.transAxes, va="top", fontsize=7.5,
+                color="#B71C1C", bbox=dict(boxstyle="round,pad=0.3", fc="#FFF5F5", ec="#EF9A9A"),
+            )
         ax.set_title(wl, fontsize=9)
         ax.set_xlabel("Dataset Fraction")
         if idx == 0:
@@ -380,7 +798,14 @@ def _render_rq3_figures(
                 key=lambda kv: kv[0],
             )
             if pts:
-                ax.plot([p[0] for p in pts], [p[1] for p in pts], marker="s", linewidth=2.0, color=colors.get(eng, "#333333"), label=eng)
+                ax.plot(
+                    [p[0] for p in pts],
+                    [p[1] for p in pts],
+                    marker="s",
+                    linewidth=2.0,
+                    color=colors.get(eng, "#333333"),
+                    label=eng,
+                )
                 plotted = True
             fpts = sorted(
                 ((float(r["fraction"]), float(r["peak_rss_mb"]), str(r["status"])) for r in wl_fail if r["engine"] == eng),
@@ -390,7 +815,16 @@ def _render_rq3_figures(
                 seen_labels: set[str] = set()
                 for fx, fy, fst in fpts:
                     lbl = f"{eng} ({fst})"
-                    ax.plot([fx], [fy], marker="x", markersize=8, markeredgewidth=2.0, linestyle="None", color=colors.get(eng, "#B71C1C"), label=lbl if lbl not in seen_labels else None)
+                    ax.plot(
+                        [fx],
+                        [fy],
+                        marker="x",
+                        markersize=8,
+                        markeredgewidth=2.0,
+                        linestyle="None",
+                        color=colors.get(eng, "#B71C1C"),
+                        label=lbl if lbl not in seen_labels else None,
+                    )
                     seen_labels.add(lbl)
                 plotted = True
         if plotted:
@@ -422,7 +856,14 @@ def _render_rq3_figures(
                     ((int(r["cores"]), float(r["speedup_vs_min_cores"])) for r in ok_core if r["engine"] == eng),
                     key=lambda kv: kv[0],
                 )
-                ax.plot([p[0] for p in pts], [p[1] for p in pts], marker="^", linewidth=2.0, color=colors.get(eng, "#333333"), label=eng)
+                ax.plot(
+                    [p[0] for p in pts],
+                    [p[1] for p in pts],
+                    marker="^",
+                    linewidth=2.0,
+                    color=colors.get(eng, "#333333"),
+                    label=eng,
+                )
             ax.legend(loc="best", fontsize=8)
         else:
             ax.text(0.5, 0.5, "No scaling measurements", ha="center", va="center", transform=ax.transAxes, fontsize=9)
@@ -498,7 +939,9 @@ def run_benchmark_suite(
     )
     warmup_runs = int(warmup_runs_override if warmup_runs_override is not None else exec_policy.get("warmup_runs", 1))
     timed_runs = int(timed_runs_override if timed_runs_override is not None else benchmarks_cfg.get("repetitions", 3))
-    timeout_sec = int(timeout_seconds_override if timeout_seconds_override is not None else exec_policy.get("timeout_seconds", 1800))
+    timeout_sec = int(
+        timeout_seconds_override if timeout_seconds_override is not None else exec_policy.get("timeout_seconds", 7200)
+    )
 
     eq_cfg = benchmarks_cfg.get("equivalence", {})
     rtol = float(eq_cfg.get("numeric_rtol", 1e-6))
@@ -628,8 +1071,14 @@ def run_benchmark_suite(
         scaling_cores = sorted({c for c in raw_cores if 1 <= c and (not respect_limit or c <= host_cpus)})
         if not scaling_cores:
             scaling_cores = [1]
-        cs_engines = [str(e) for e in cs_cfg.get("engines", ["duckdb", "spark"]) if e in active_engines and e != "pandas"]
-        cs_workloads = [canonical_workload_name(w) for w in cs_cfg.get("workloads", ["join_metrics_resources_host", "aggregate_edges"]) if w in workloads]
+        cs_engines = [
+            str(e) for e in cs_cfg.get("engines", ["duckdb", "spark"]) if e in active_engines and e != "pandas"
+        ]
+        cs_workloads = [
+            canonical_workload_name(w)
+            for w in cs_cfg.get("workloads", ["join_metrics_resources_host", "aggregate_edges"])
+            if w in workloads
+        ]
         max_frac = max(subset_inputs.keys()) if subset_inputs else 1.0
 
         core_results: list[dict[str, Any]] = []
@@ -658,7 +1107,11 @@ def run_benchmark_suite(
                             t_m = float(res["t_exec_median_sec"])
                             if c == scaling_cores[0]:
                                 base_1c = t_m
-                            res["speedup_vs_min_cores"] = (base_1c / t_m) if (base_1c and t_m > 0.0) else 1.0
+                            res["speedup_vs_min_cores"] = (
+                                (base_1c / t_m)
+                                if (base_1c is not None and t_m > 0.0)
+                                else (1.0 if (c == scaling_cores[0] and base_1c is not None) else None)
+                            )
                         else:
                             res["speedup_vs_min_cores"] = None
                         core_results.append(res)
@@ -689,6 +1142,7 @@ def run_benchmark_suite(
             )
             for r in all_rows:
                 runs = r.get("run_durations_sec") or [None]
+                spill_csv = _format_spill_csv(r.get("spill_mb", "NA"))
                 for idx, d in enumerate(runs):
                     wtr.writerow(
                         [
@@ -702,7 +1156,7 @@ def run_benchmark_suite(
                             f"{float(d):.6f}" if d is not None else "",
                             f"{float(r['t_init_sec']):.6f}" if "t_init_sec" in r else "",
                             f"{float(r['peak_rss_mb']):.2f}",
-                            r.get("spill_mb", "NA"),
+                            spill_csv,
                             r.get("row_count", ""),
                             r.get("checksum", ""),
                             scope_note,
@@ -743,32 +1197,17 @@ def run_benchmark_suite(
                         f"{float(r['t_exec_median_sec']):.4f}" if "t_exec_median_sec" in r else "",
                         f"{float(r['t_exec_iqr_sec']):.4f}" if "t_exec_iqr_sec" in r else "",
                         f"{float(r['peak_rss_mb']):.2f}",
-                        r.get("spill_mb", "NA"),
+                        _format_spill_csv(r.get("spill_mb", "NA")),
                         r.get("row_count", ""),
-                        f"{float(r['speedup_vs_min_cores']):.3f}" if r.get("speedup_vs_min_cores") is not None else "",
+                        f"{float(r['speedup_vs_min_cores']):.3f}"
+                        if r.get("speedup_vs_min_cores") is not None
+                        else "",
                         scope_note,
                     ]
                 )
 
-        sum_tex = tab_root / "rq3_benchmark_summary.tex"
-        tex_lines = [
-            f"% RQ3 engine comparison summary ({scope_note})",
-            r"\begin{tabular}{llrrrrrll}",
-            r"\hline",
-            r"Engine & Workload & Fraction & Cores & $t_{\text{init}}$ (s) & $t_{\text{exec}}$ (s) & Peak RSS (MB) & Spill & Status \\",
-            r"\hline",
-        ]
-        for r in size_results:
-            ti = f"{float(r['t_init_sec']):.3f}" if "t_init_sec" in r else "--"
-            te = f"{float(r['t_exec_median_sec']):.3f}" if "t_exec_median_sec" in r else "--"
-            spill = _tex_escape(r.get("spill_mb", "NA"))
-            tex_lines.append(
-                f"{_tex_escape(r['engine'])} & {_tex_escape(r['workload'])} & "
-                f"{float(r['fraction']):.2f} & {int(r['cores'])} & {ti} & {te} & "
-                f"{float(r['peak_rss_mb']):.1f} & {spill} & {_tex_escape(r['status'])} \\\\"
-            )
-        tex_lines.extend([r"\hline", r"\end{tabular}", ""])
-        sum_tex.write_text("\n".join(tex_lines), encoding="utf-8", newline="\n")
+        sum_tex = _export_rq3_tex(size_results, tab_root, scope_note, core=False)
+        core_tex = export_rq3_core_scaling_tex(core_results, tab_root, scope_note)
 
         equiv_path = out_root / "rq3_equivalence_check.json"
         equiv_path.write_text(json.dumps(equivalence_checks, indent=2), encoding="utf-8")
@@ -795,6 +1234,7 @@ def run_benchmark_suite(
                 "raw_csv": str(raw_csv),
                 "summary_csv": str(sum_csv),
                 "summary_tex": str(sum_tex),
+                "core_scaling_tex": str(core_tex),
                 "equivalence_json": str(equiv_path),
                 "fig_latency": p_lat,
                 "fig_peak_rss": p_rss,

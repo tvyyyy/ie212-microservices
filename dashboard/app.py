@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,77 @@ def _render_preliminary_rq1_diagnostics(tables: dict[str, Any]) -> None:
         st.subheader("Degree and telemetry · first 10 minutes")
         st.caption("T36 ranks matched services by total degree. Each median summarizes services in that tier.")
         st.dataframe(tables["t36_degree_sample"], hide_index=True, width="stretch")
+
+
+def _multi_engine_checks(checks: list[dict] | None) -> Iterator[tuple[tuple[str, float] | int, dict]]:
+    for index, check in enumerate(checks or []):
+        engines = check.get("engines_compared")
+        if engines is not None and len(engines) < 2:
+            continue
+        if "workload" in check and "fraction" in check:
+            yield (str(check["workload"]), round(float(check["fraction"]), 4)), check
+        else:
+            yield index, check
+
+
+def _rq3_metrics(summary: pd.DataFrame | None, checks: list[dict] | None) -> dict[str, int | str]:
+    statuses = summary["status"].value_counts() if summary is not None and not summary.empty else {}
+    results = {}
+    for key, check in _multi_engine_checks(checks):
+        results[key] = results.get(key, True) and check.get("passed") is True
+    return {
+        "Configurations": len(summary) if summary is not None else 0,
+        "OK": int(statuses.get("ok", 0)),
+        "OOM": int(statuses.get("oom", 0)),
+        "Equivalence": f"{sum(results.values())}/{len(results)}",
+    }
+
+
+def _filter_rq3(summary: pd.DataFrame | None, mode: str, engine: str) -> pd.DataFrame:
+    if summary is None or summary.empty:
+        return pd.DataFrame()
+    if mode != "All":
+        summary = summary[summary["mode"] == mode]
+    if engine != "All":
+        summary = summary[summary["engine"] == engine]
+    return summary
+
+
+def _rq3_consistency_warning(
+    summary: pd.DataFrame | None,
+    checks: list[dict[str, Any]] | None,
+    rq3_summary: dict[str, Any] | None = None,
+) -> str | None:
+    observed = {}
+    seen = set()
+    for key, check in _multi_engine_checks(checks):
+        if isinstance(key, int):
+            continue
+        if key in seen:
+            return f"RQ3 artifacts JSON contains duplicate equivalence checks for (workload, fraction) {key}."
+        seen.add(key)
+        if check.get("engines_compared"):
+            observed[key] = frozenset(str(e) for e in check["engines_compared"])
+    if summary is None or summary.empty:
+        return None
+    if isinstance(rq3_summary, dict) and rq3_summary.get("scope_note") and "scope_note" in summary.columns:
+        csv_scopes = {str(s) for s in summary["scope_note"].dropna().unique()}
+        if csv_scopes and str(rq3_summary["scope_note"]) not in csv_scopes:
+            return f"RQ3 scope mismatch between CSV ({sorted(csv_scopes)}) and artifacts JSON ({rq3_summary['scope_note']})."
+    if checks and {"mode", "status", "workload", "fraction", "engine"}.issubset(summary.columns):
+        ok_size = summary[(summary["mode"] == "size_scaling") & (summary["status"] == "ok")]
+        expected = {
+            (str(w), round(float(f), 4)): frozenset(str(e) for e in grp["engine"])
+            for (w, f), grp in ok_size.groupby(["workload", "fraction"])
+            if len(grp) >= 2
+        }
+        if observed and expected != observed:
+            return (
+                f"RQ3 reports CSV expects {len(expected)} multi-engine equivalence groups, "
+                f"but artifacts JSON matches {len(observed)} with differing engines/pairs; "
+                "verify Artifacts and Reports directories match."
+            )
+    return None
 
 
 def main() -> None:
@@ -197,11 +269,22 @@ def main() -> None:
 
     with tab4:
         st.subheader("RQ3 Subprocess-Isolated Engine Benchmark (DuckDB 2.0.1 vs Pandas 2.3.3 vs PySpark 4.1.4)")
-        if bundle["rq3_equiv"] is not None:
-            st.markdown("**Output Equivalence Checksum Audit**")
-            st.json(bundle["rq3_equiv"])
-        if bundle["tables"]["rq3_summary"] is not None:
-            st.dataframe(bundle["tables"]["rq3_summary"], width="stretch")
+        summary = bundle["tables"]["rq3_summary"]
+        checks = bundle["rq3_equiv"]
+        rq3_warn = _rq3_consistency_warning(summary, checks, bundle.get("rq3_summary"))
+        if rq3_warn:
+            st.warning(rq3_warn)
+        kpis = _rq3_metrics(summary, checks)
+        for column, (label, value) in zip(st.columns(4), kpis.items()):
+            column.metric(label, value)
+        if checks:
+            with st.expander("Output Equivalence Checksum Audit"):
+                st.json(checks)
+        if summary is not None and not summary.empty:
+            mode_col, engine_col = st.columns(2)
+            mode = mode_col.selectbox("Mode", ["All", "size_scaling", "core_scaling"])
+            engine = engine_col.selectbox("Engine", ["All", *sorted(summary["engine"].unique())])
+            st.dataframe(_filter_rq3(summary, mode, engine), hide_index=True, width="stretch")
         else:
             st.caption("`rq3_benchmark_summary.csv` not yet generated.")
 

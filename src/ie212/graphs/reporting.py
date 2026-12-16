@@ -42,6 +42,7 @@ def _tex_escape(text: Any) -> str:
         ("_", r"\_"),
         ("{", r"\{"),
         ("}", r"\}"),
+        ("^", r"\textasciicircum{}"),
     )
     for old, new in replacements:
         s = s.replace(old, new)

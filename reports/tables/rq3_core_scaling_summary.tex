@@ -1,0 +1,23 @@
+% RQ3 core scaling summary (full_12h_production)
+\begin{tabular}{llrrrrrrl}
+\hline
+Engine & Workload & Cores & $t_{\text{init}}$ (s) & $t_{\text{exec}}$ (s) & Peak RSS (MB) & Spill & Speedup & Status \\
+\hline
+duckdb & join\_metrics\_resources\_host & 1 & 0.082 & 1968.983 & 6232.1 & 13179.4 & 1.000 & ok \\
+duckdb & join\_metrics\_resources\_host & 2 & 0.281 & 1560.893 & 6316.6 & 13742.8 & 1.261 & ok \\
+duckdb & join\_metrics\_resources\_host & 4 & 0.286 & 666.648 & 6236.4 & 15736.6 & 2.954 & ok \\
+duckdb & join\_metrics\_resources\_host & 8 & 0.269 & 593.540 & 5955.3 & 18094.4 & 3.317 & ok \\
+spark & join\_metrics\_resources\_host & 1 & 14.452 & 1998.839 & 3065.1 & 302.4 & 1.000 & ok \\
+spark & join\_metrics\_resources\_host & 2 & 12.891 & 1141.903 & 3550.4 & 585.7 & 1.750 & ok \\
+spark & join\_metrics\_resources\_host & 4 & 12.787 & 786.648 & 4984.2 & 1138.2 & 2.541 & ok \\
+spark & join\_metrics\_resources\_host & 8 & 12.902 & 834.749 & 5765.8 & 2159.3 & 2.395 & ok \\
+duckdb & aggregate\_edges & 1 & 0.323 & 104.563 & 242.4 & 0.0 & 1.000 & ok \\
+duckdb & aggregate\_edges & 2 & 0.122 & 48.542 & 265.9 & 0.0 & 2.154 & ok \\
+duckdb & aggregate\_edges & 4 & 0.146 & 32.898 & 337.2 & 0.0 & 3.178 & ok \\
+duckdb & aggregate\_edges & 8 & 0.115 & 25.868 & 387.5 & 0.0 & 4.042 & ok \\
+spark & aggregate\_edges & 1 & 18.872 & 180.319 & 1191.2 & 1.8 & 1.000 & ok \\
+spark & aggregate\_edges & 2 & 20.727 & 125.353 & 1441.2 & 3.2 & 1.438 & ok \\
+spark & aggregate\_edges & 4 & 21.216 & 70.702 & 1983.9 & 5.6 & 2.550 & ok \\
+spark & aggregate\_edges & 8 & 16.578 & 46.410 & 1882.5 & 8.3 & 3.885 & ok \\
+\hline
+\end{tabular}

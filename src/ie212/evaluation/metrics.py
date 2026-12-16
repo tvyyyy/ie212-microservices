@@ -509,6 +509,71 @@ def evaluate_super_service_p95_and_alerts(
     }
 
 
+def render_rq2_ablation_and_spike_figures(
+    metric_rows: Sequence[Mapping[str, Any]], fig_root: Path, scope_note: str
+) -> tuple[str, str]:
+    """Render MAE comparisons from evaluation records or saved CSV rows."""
+    lgb_metrics = [r for r in metric_rows if r["model_name"] == "lightgbm"]
+    ridge_metrics = [r for r in metric_rows if r["model_name"] == "ridge"]
+    panels = [(rows, title, color) for rows, title, color in (
+        (lgb_metrics, "Global LightGBM", "#1B365D"),
+        (ridge_metrics, "Ridge", "#607D8B"),
+    ) if rows]
+    fig1 = Figure(figsize=(11 if len(panels) == 2 else 7, 4.5), layout="constrained")
+    fig1.suptitle(f"RQ2 Ablation Ladder Pooled MAE ({scope_note})", fontsize=11)
+    if not panels:
+        fig1.add_subplot().text(0.5, 0.5, "No ablation metrics", ha="center", va="center")
+    for i, (rows, title, color) in enumerate(panels, 1):
+        ax = fig1.add_subplot(1, len(panels), i)
+        values = {r["feature_set"]: float(r["pooled_mae"]) for r in rows}
+        labels = [fs for fs in FEATURE_SETS_EXPECTED if fs in values]
+        heights = [values[fs] for fs in labels]
+        bars = ax.bar(labels, heights, color=color, width=0.65)
+        ax.set_title(title, fontsize=10)
+        ax.set_ylabel("Pooled MAE (ms)")
+        ax.set_axisbelow(True)
+        ax.grid(True, axis="y", linestyle="--", alpha=0.4)
+        if rows is lgb_metrics:
+            limits = heights.copy()
+            refs = {"persistence": "#C85A17", "moving_average_5m": "#2E7D32"}
+            for r in metric_rows:
+                name = r["model_name"]
+                if name in refs:
+                    limits.append(float(r["pooled_mae"]))
+                    ax.axhline(limits[-1], color=refs[name], linestyle="--", label=name)
+            if ax.lines:
+                ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.1), ncol=2, fontsize=8)
+            if limits:
+                pad = max(max(limits) - min(limits), max(limits) * 0.1, 1e-6)
+                ax.set_ylim(max(0, min(limits) - pad * 0.35), max(limits) + pad * 0.18)
+        else:
+            ax.margins(y=0.15)
+            ax.set_xlabel("expm1 extrapolation can amplify large predictions", fontsize=9)
+        ax.bar_label(bars, fmt="%.3f" if rows is lgb_metrics else "%.2f", padding=3, fontsize=8,
+                     bbox=dict(fc="white", ec="none", pad=0.6))
+    fig_bar = _save_fig(fig1, fig_root / "rq2_ablation_mae_bar.png")
+
+    fig2 = Figure(figsize=(7.0, 4.2))
+    ax2 = fig2.add_subplot(111)
+    if lgb_metrics:
+        x2 = np.arange(len(lgb_metrics))
+        w2 = 0.36
+        ax2.bar(x2 - w2 / 2, [float(r["pooled_mae"]) for r in lgb_metrics], width=w2, color="#2E7D32", label="All Test Minutes")
+        ax2.bar(x2 + w2 / 2, [float(r["spike_mae"]) for r in lgb_metrics], width=w2, color="#C85A17", label="Val-P95 Spike Regime")
+        ax2.set_xticks(x2)
+        ax2.set_xticklabels([r["feature_set"] for r in lgb_metrics])
+        ax2.set_ylim(0, max(ax2.dataLim.ymax, 1e-6) * 1.22)
+        ax2.legend(loc="upper center", ncol=2, fontsize=8)
+    else:
+        ax2.text(0.5, 0.5, "No spike comparison data", ha="center", va="center")
+    ax2.set_title(f"RQ2 LightGBM Overall vs Val-P95 Spike Regime MAE ({scope_note})", fontsize=10)
+    ax2.set_ylabel("MAE (ms)")
+    ax2.grid(True, axis="y", linestyle="--", alpha=0.4)
+    fig_spike = _save_fig(fig2, fig_root / "rq2_spike_regime_comparison.png")
+
+    return fig_bar, fig_spike
+
+
 def evaluate_rq2_predictions(
     *,
     predictions_dir: str | Path,
@@ -811,48 +876,7 @@ def evaluate_rq2_predictions(
     a_tex.extend([r"\hline", r"\end{tabular}", ""])
     ablation_tex.write_text("\n".join(a_tex), encoding="utf-8", newline="\n")
 
-    # Figures
-    lgb_metrics = [r for r in metric_rows if r["model_name"] == "lightgbm"]
-    ridge_metrics = [r for r in metric_rows if r["model_name"] == "ridge"]
-
-    fig1 = Figure(figsize=(7.0, 4.2))
-    ax1 = fig1.add_subplot(111)
-    fset_order = [fs for fs in FEATURE_SETS_EXPECTED if any(r["feature_set"] == fs for r in metric_rows)]
-    if fset_order:
-        x = np.arange(len(fset_order))
-        w = 0.36
-        if ridge_metrics:
-            rmap = {r["feature_set"]: r["pooled_mae"] for r in ridge_metrics}
-            ax1.bar(x - w / 2, [rmap.get(fs, 0.0) for fs in fset_order], width=w, color="#607D8B", label="Ridge")
-        if lgb_metrics:
-            lmap = {r["feature_set"]: r["pooled_mae"] for r in lgb_metrics}
-            ax1.bar(x + w / 2, [lmap.get(fs, 0.0) for fs in fset_order], width=w, color="#1B365D", label="Global LightGBM")
-        ax1.set_xticks(x)
-        ax1.set_xticklabels(fset_order)
-        ax1.legend(loc="best", fontsize=8)
-    else:
-        ax1.text(0.5, 0.5, "No ablation metrics", ha="center", va="center")
-    ax1.set_title(f"RQ2 Ablation Ladder Pooled MAE ({scope_note})", fontsize=10)
-    ax1.set_ylabel("Pooled MAE (ms)")
-    ax1.grid(True, axis="y", linestyle="--", alpha=0.4)
-    fig_bar = _save_fig(fig1, fig_root / "rq2_ablation_mae_bar.png")
-
-    fig2 = Figure(figsize=(7.0, 4.2))
-    ax2 = fig2.add_subplot(111)
-    if lgb_metrics:
-        x2 = np.arange(len(lgb_metrics))
-        w2 = 0.36
-        ax2.bar(x2 - w2 / 2, [r["pooled_mae"] for r in lgb_metrics], width=w2, color="#2E7D32", label="All Test Minutes")
-        ax2.bar(x2 + w2 / 2, [r["spike_mae"] for r in lgb_metrics], width=w2, color="#C85A17", label="Top 5% Spike Regime")
-        ax2.set_xticks(x2)
-        ax2.set_xticklabels([r["feature_set"] for r in lgb_metrics])
-        ax2.legend(loc="best", fontsize=8)
-    else:
-        ax2.text(0.5, 0.5, "No spike comparison data", ha="center", va="center")
-    ax2.set_title(f"RQ2 LightGBM Overall vs Top-5% Spike Regime MAE ({scope_note})", fontsize=10)
-    ax2.set_ylabel("MAE (ms)")
-    ax2.grid(True, axis="y", linestyle="--", alpha=0.4)
-    fig_spike = _save_fig(fig2, fig_root / "rq2_spike_regime_comparison.png")
+    fig_bar, fig_spike = render_rq2_ablation_and_spike_figures(metric_rows, fig_root, scope_note)
 
     # Top-15 Feature Importances (set C LightGBM)
     fig3 = Figure(figsize=(7.2, 4.8))
